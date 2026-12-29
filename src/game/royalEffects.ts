@@ -52,7 +52,6 @@ import {
   SMOKE_SHAPES,
   drawSkySpokes,
   drawSkyStar,
-  drawSkyStreak,
   drawSkyTrail,
   drawSkyVortex,
   emberFlicker,
@@ -586,10 +585,11 @@ function computeMatchBeamWave(uRaw: number) {
   };
 }
 
-// Sparks split diagonally into the gaps between refilling candies.
+// Straight matches open in two fans. End sparks bend away from the middle.
 // A forge reverses the motion and brings each point to the actual spawn cell.
 export function computeMatchSpark(
   from: VfxPoint, target: VfxPoint, age: number, size: number, direction: number, forge: boolean,
+  axis?: 'h' | 'v', position = 0,
 ) {
   const t = clamp(Number.isFinite(age) ? age : 0, 0, 1);
   const arc = 4 * t * (1 - t);
@@ -600,6 +600,16 @@ export function computeMatchSpark(
     return {
       x: from.x + dx * t * t - dy * bend,
       y: from.y + dy * t * t + dx * bend,
+      alpha: arc,
+    };
+  }
+  if (axis) {
+    const spread = 1 - (1 - t) ** 3;
+    const across = direction * size * (0.12 + 0.45 * spread - 0.09 * Math.abs(position) * arc);
+    const along = size * position * (0.28 * spread + 0.19 * t * t);
+    return {
+      x: from.x + (axis === 'h' ? along : across),
+      y: from.y + (axis === 'h' ? across : along) - size * 0.09 * arc,
       alpha: arc,
     };
   }
@@ -618,23 +628,30 @@ function drawMatchSparks(
   for (let i = 0; i < beam.points.length; i++) {
     const point = beam.points[i];
     if (forge && point.x === target.x && point.y === target.y) continue;
-    // Match the candy implosion. On a regular clear the cells light up
-    // in order just as the candy finishes swelling, before the refill.
-    const delay = forge ? 0.04 : 0.055 + 0.044 * i / (beam.points.length - 1);
+    // Release the center at peak swell, then peel outward toward both ends.
+    const position = 2 * i / (beam.points.length - 1) - 1;
+    const delay = forge ? 0.04 : POP_RELEASE + 0.02 * Math.abs(position);
     const age = (beam.life - delay) / (forge ? SPECIAL_IMPLOSION_DURATION - delay : 0.15);
     if (age <= 0 || age >= 1) continue;
     const count = full ? 2 : 1;
     for (let j = 0; j < count; j++) {
       const sign = (i + j) % 2 ? -1 : 1;
-      const spark = computeMatchSpark(point, target, age, size, sign, forge);
+      const spark = computeMatchSpark(point, target, age, size, sign, forge, beam.axis, position);
       ctx.save();
       // Sample the same path behind the mote so the tail follows the forge arc
       const history = Math.min(age, forge ? 0.12 : 0.22);
-      const tail = computeMatchSpark(point, target, age - history, size, sign, forge);
+      const tail = computeMatchSpark(point, target, age - history, size, sign, forge, beam.axis, position);
       ctx.globalAlpha = spark.alpha;
       drawSkyTrail(ctx, spark.x, spark.y, Math.atan2(spark.y - tail.y, spark.x - tail.x),
         Math.hypot(spark.x - tail.x, spark.y - tail.y) + size * 0.06, size * (j ? 0.06 : 0.09), beam.color);
       drawSkyGlow(ctx, spark.x, spark.y, size * (j ? 0.2 : 0.32) * (0.45 + spark.alpha * 0.55), beam.lightColor);
+      if (!forge) {
+        // Give the existing trail a small, tumbling sugar tip.
+        ctx.translate(spark.x, spark.y);
+        ctx.rotate(sign * (age * 1.8 + position * 0.4));
+        drawDiamondShard(ctx, size * (j ? 0.055 : 0.085) * Math.sqrt(spark.alpha),
+          0.68, beam.color, beam.lightColor, '#ffffff');
+      }
       ctx.restore();
     }
   }
@@ -2324,8 +2341,8 @@ export function renderRoyalEffects(
     }
     ctx.restore();
 
-    if (vfx.particleLevel !== 'off') {
-      drawMatchSparks(ctx, beam, sCell, vfx.particleLevel === 'full' && !vfx.reducedMotion);
+    if (vfx.particleLevel !== 'off' && !vfx.reducedMotion) {
+      drawMatchSparks(ctx, beam, sCell, vfx.particleLevel === 'full');
     }
     if (beam.isSpecialForge) {
       // Crisp pastel-safe forge pulse with converging diamonds and snapping birth ring at SPECIAL_IMPLOSION_DURATION.
@@ -2575,6 +2592,7 @@ export function renderRoyalParticles(ctx: CanvasRenderingContext2D, vfx: GameVfx
       remaining--;
       if (p.life < 0 || p.life >= p.maxLife) continue;
       const isSmoke = p.kind === 'smoke-puff';
+      if (isSmoke && vfx.reducedMotion) continue;
       const isSolid = !isSmoke && SOLID_KINDS.has(p.kind);
       const particlePass = isSmoke ? 0 : isSolid ? 1 : 2;
       if (particlePass !== pass) continue;
@@ -2583,7 +2601,7 @@ export function renderRoyalParticles(ctx: CanvasRenderingContext2D, vfx: GameVfx
         if (p.cascadeWave !== undefined) drawCascadeWave(ctx, p, p.cascadeWave);
         else drawRoyalShockwave(ctx, p, u);
       } else if (pass < 2) {
-        drawSolidPiece(ctx, p, 1 - u, vfx.time, vfx.reducedMotion);
+        drawSolidPiece(ctx, p, 1 - u);
       } else {
         drawLightPiece(ctx, p, 1 - u, vfx.time, vfx.reducedMotion, pictureOf);
       }
@@ -2600,8 +2618,8 @@ function applyBounceSquash(ctx: CanvasRenderingContext2D, p: PooledParticle) {
   else ctx.scale(scaleY, scaleX);
 }
 
-/** Luminous blast plumes (vfx.ts), faceted crystals, glazed shards, foil ribbons, crumbs and bubbles. `left` runs from 1 down to 0. */
-function drawSolidPiece(ctx: CanvasRenderingContext2D, p: PooledParticle, left: number, time: number, reducedMotion: boolean) {
+/** Soft smoke plumes, faceted crystals, glazed shards, foil ribbons, crumbs and bubbles. `left` runs from 1 down to 0. */
+function drawSolidPiece(ctx: CanvasRenderingContext2D, p: PooledParticle, left: number) {
   const alpha = clamp(p.alpha * Math.min(1, left * 1.6), 0, 1);
   if (alpha <= 0.01) return;
   const edge = p.secondaryColor || '#ffffff';
@@ -2627,42 +2645,11 @@ function drawSolidPiece(ctx: CanvasRenderingContext2D, p: PooledParticle, left: 
       const isBlast = p.explosionId > 0;
       const pose = computeSmokeState(p.size, p.alpha, u, isBlast, p.vx, p.rotation, seed);
       if (pose.opacity <= 0.01) break;
-      const accentColor = edge !== '#ffffff' ? edge : p.color;
-      const tintColor = isBlast ? accentColor : p.color;
-      const tone = inferBlastTone(tintColor);
-      const heatColor = sparkHeatColor(tone, left, tintColor);
-      const flicker = emberFlicker(seed, time, reducedMotion);
-      const plumeAlpha = clamp(pose.opacity * flicker, 0, 1);
-      const radius = pose.radius * (isBlast ? 0.94 : 0.78);
       const shape = Math.floor(Math.abs(seed * 31.7)) % SMOKE_SHAPES;
-
-      // Replace opaque smoke cloud with luminous vfx.ts energy plume (ring + cooling motes + flare + star)
-      ctx.globalAlpha = plumeAlpha;
-      drawSkySmoke(ctx, radius, tintColor, u, shape);
-
-      if (isBlast) {
-        // Velocity-aligned speed streak while the blast burst is fresh
-        const speed = Math.hypot(p.vx, p.vy);
-        if (left > 0.34 && speed > 18) {
-          const streakLen = radius * (0.65 + u * 0.65);
-          const heading = Math.atan2(p.vy, p.vx);
-          ctx.globalAlpha = clamp(plumeAlpha * Math.min(1, (left - 0.34) / 0.55) * 0.85, 0, 1);
-          drawSkyStreak(ctx, 0, 0, heading, -streakLen * 0.45, streakLen, Math.max(1.2, radius * 0.095), heatColor);
-        }
-
-        // Secondary outer cooling spark motes give blasts crisp layered depth without clouding the board
-        const outerDist = radius * (0.48 + u * 0.42);
-        const outerR = Math.max(1.2, radius * 0.24 * Math.min(1.15, sparkScale(left)));
-        for (let mi = 0; mi < 2; mi++) {
-          const ang = seed * 2.1 + Math.PI * mi + u * (mi === 0 ? 1.1 : -0.9);
-          ctx.globalAlpha = clamp(plumeAlpha * 0.78, 0, 1);
-          drawSkyMote(ctx, Math.cos(ang) * outerDist, Math.sin(ang) * outerDist, outerR, tintColor, heatColor);
-        }
-      } else if (left > 0.25) {
-        // Crisp compact impact glint for obstacle, icing, and hammer hits
-        ctx.globalAlpha = clamp(plumeAlpha * 0.82, 0, 1);
-        drawSkyStar(ctx, 0, 0, Math.max(1.5, radius * 0.46 * Math.min(1.1, sparkScale(left))), seed + u * 1.1, heatColor);
-      }
+      ctx.rotate(pose.rotation);
+      ctx.scale(pose.scaleX, pose.scaleY);
+      ctx.globalAlpha = pose.opacity;
+      drawSkySmoke(ctx, pose.radius * (isBlast ? 0.94 : 0.78), p.color, u, shape);
       break;
     }
     case 'sugar-crystal': {

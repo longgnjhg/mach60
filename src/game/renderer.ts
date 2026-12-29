@@ -560,6 +560,7 @@ interface ImpactCrack {
 }
 
 interface ActiveMatchBeam {
+  axis?: 'h' | 'v';
   points: Array<{ x: number; y: number }>;
   centerX: number;
   centerY: number;
@@ -631,11 +632,11 @@ const POOL_SIZE = 1024;
 // Units are cells and seconds. The candy pieces lead the burst, followed by
 // the falling sugar and the lighter, slower glints.
 const CLEAR_SPRAY = [
-  { kind: 'jelly-droplet', count: 10, speed: 5.1, size: 0.17, gravity: 8, drag: 0.942, lag: 0, life: 0.35 },
-  { kind: 'sugar-crystal', count: 6, speed: 4.2, size: 0.135, gravity: 14, drag: 0.965, lag: 0.016, life: 0.41 },
-  { kind: 'star-burst', count: 6, speed: 4.5, size: 0.16, gravity: 1.2, drag: 0.925, lag: 0.048, life: 0.31 },
-  { kind: 'candy-shard', count: 4, speed: 3.2, size: 0.13, gravity: 14, drag: 0.963, lag: 0.024, life: 0.42 },
-  { kind: 'glow-ember', count: 4, speed: 1.7, size: 0.092, gravity: -2.5, drag: 0.955, lag: 0.09, life: 0.42 },
+  { kind: 'jelly-droplet', count: 8, speed: 5.1, size: 0.17, gravity: 8, drag: 0.942, lag: 0, life: 0.35 },
+  { kind: 'sugar-crystal', count: 4, speed: 4.2, size: 0.135, gravity: 14, drag: 0.965, lag: 0.016, life: 0.41 },
+  { kind: 'star-burst', count: 4, speed: 4.5, size: 0.16, gravity: 1.2, drag: 0.925, lag: 0.048, life: 0.31 },
+  { kind: 'candy-shard', count: 3, speed: 3.2, size: 0.13, gravity: 14, drag: 0.963, lag: 0.024, life: 0.42 },
+  { kind: 'glow-ember', count: 3, speed: 1.7, size: 0.092, gravity: -2.5, drag: 0.955, lag: 0.09, life: 0.42 },
 ] as const;
 
 export const MAX_CONCURRENT_PRACTICAL_EFFECTS = 7;
@@ -1575,9 +1576,9 @@ export class GameVfxState {
     // Size each fan before laying out angles. Sampling every fourth particle
     // afterwards would select the same material over and over.
     const budget = density / stride;
-    const drops = Math.round(14 * budget * (0.6 + 0.4 * scale));
-    const pieces = Math.round(20 * budget * (0.5 + 0.5 * scale));
-    const embers = Math.round(7 * budget);
+    const drops = Math.round(12 * budget * (0.6 + 0.4 * scale));
+    const pieces = Math.round(12 * budget * (0.5 + 0.5 * scale));
+    const embers = Math.round(4 * budget);
     const candy: ShatterKey = { color, special: 'none' };
     for (let i = 0; i < drops; i++) {
       const a = phase + (i + Math.random() * 0.3) * Math.PI * 2 / drops;
@@ -2229,6 +2230,9 @@ export class GameVfxState {
       const centerY = metrics.originY + (m.spawnPos.row + 0.5) * metrics.cellSize;
       const isSpecialForge = m.spawnSpecial !== 'none';
       this.pushMatchBeam({
+        axis: isSpecialForge ? undefined
+          : ordered.every(p => p.row === ordered[0].row) ? 'h'
+          : ordered.every(p => p.col === ordered[0].col) ? 'v' : undefined,
         points,
         centerX,
         centerY,
@@ -3416,9 +3420,20 @@ export class GameVfxState {
 
         // Lay out the *visible* particles, so even two drops fly to opposite
         // sides. Rotate the next material into the gaps left by the last one.
-        const share = Math.max(0.5, Math.min(1, 8 / clearCount)) * boostCount;
+        const share = Math.max(0.3, Math.min(1, 6 / clearCount)) * boostCount;
         const density = share / computeParticleSpawnStride(this.particleLevel);
         const candy: ShatterKey = { color, special: 'none' };
+        // Launch the largest drops across the match, leaving the line itself
+        // clear. The syrup jets use the same phase to land between drops.
+        const line = this.matchBeams.find(beam => beam.life === 0 && beam.axis &&
+          beam.points.some(p => p.x === pt.x && p.y === pt.y));
+        if (line) {
+          const tilt = Math.sin(splash.seed) * 0.18;
+          splash.seed = (line.axis === 'h' ? Math.PI / 2 : 0) + tilt;
+        }
+        // Shorten flights along a row or column so adjacent fans stay distinct.
+        const spreadX = line?.axis === 'h' ? 0.58 : 1;
+        const spreadY = line?.axis === 'v' ? 0.58 : 1;
         let phase = splash.seed;
         for (const layer of CLEAR_SPRAY) {
           sprayRemainder += layer.count * density;
@@ -3433,7 +3448,7 @@ export class GameVfxState {
             const dy = Math.sin(angle);
             // Two opposite pieces carry the original silhouette. Keep just one
             // when a chain fills the board or the player chooses fewer particles.
-            const miniature = layer.kind === 'jelly-droplet' && (i === 0 || (count >= 5 && i === Math.floor(count / 2)));
+            const miniature = layer.kind === 'jelly-droplet' && (i === 0 || (count >= 4 && i === Math.floor(count / 2)));
             const speed = unit * (miniature ? 6.4 : layer.speed) * (0.84 + Math.random() * 0.32);
             const gravity = miniature ? 16 : layer.gravity;
             const petal = star && i === count - 1 && count > 1 && (clearCount >= 4 || this.feverIntensity > 0.35);
@@ -3441,7 +3456,7 @@ export class GameVfxState {
             const particleColor = star && i === 0 ? '#ffce48' : tint;
             this.spawnParticle(
               pt.x + dx * unit * 0.16, pt.y + dy * unit * 0.16,
-              dx * speed, dy * speed - unit * (layer.kind === 'glow-ember' ? 1 : gravity * 0.12),
+              dx * speed * spreadX, dy * speed * spreadY - unit * (layer.kind === 'glow-ember' ? 1 : gravity * 0.12),
               unit * layer.size * (0.85 + Math.random() * 0.3), particleColor,
               (miniature ? 0.46 : layer.life) * (0.9 + Math.random() * 0.2), petal ? 'petal-spark' : layer.kind,
               {

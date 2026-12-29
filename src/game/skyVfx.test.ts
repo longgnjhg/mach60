@@ -83,7 +83,7 @@ test('Sky fragments each draw a body and a highlight', () => {
   drawSkyDebris(ctx, 8, 0.4, '#92400e', '#fde68a');
   assert.equal(drawn.fills, 4);
   drawSkySmoke(ctx, 8, '#ffffff');
-  assert.ok(drawn.fills >= 5, 'replaced smoke cluster draws motes, flare, and star');
+  assert.ok(drawn.fills >= 5, 'smoke draws overlapping billows');
 });
 
 test('the warm-up covers every tone in small steps and is safe without a DOM', () => {
@@ -116,20 +116,35 @@ test('layers too faint to see are not drawn, and a blast on a fire wave leaves o
   assert.ok(widest(true) < widest(false));
 });
 
-test('smoke replacement stays finite at any age and shape, and leaves the canvas opacity as it found it', () => {
+test('smoke stays finite at any age and shape, and leaves the canvas opacity as it found it', () => {
   for (const u of [-1, 0, 0.2, 0.5, 0.99, 1, 2]) {
     for (const shape of [-450.7, 0, 1, 2, 3, 4, 899.3]) {
       const { ctx, drawn } = mockCtx();
       ctx.globalAlpha = 0.6;
       drawSkySmoke(ctx, 20, '#e4dff0', u, shape);
       assert.equal(ctx.globalAlpha, 0.6);
-      assert.ok(drawn.fills >= 4, 'draws ring, motes, and star glint');
+      assert.equal(drawn.fills, 4, 'one body, two shoulders and a rising crown');
       assert.equal(drawn.depth, 0);
     }
   }
   assert.equal(smokeAlpha(1), 0);
   assert.equal(smokeAlpha(0), 0);
   assert.ok(smokeAlpha(0.75) > 0.4 && smokeAlpha(0.75) <= 0.95);
+});
+
+test('smoke lifts at the crown and spreads at the shoulders as it cools', () => {
+  const sample = (age: number) => {
+    const { ctx } = mockCtx();
+    const lobes: { x: number; y: number; opacity: number }[] = [];
+    ctx.arc = (x, y) => { lobes.push({ x, y, opacity: ctx.globalAlpha }); };
+    drawSkySmoke(ctx, 20, '#e4dff0', age, 2);
+    return lobes;
+  };
+  const young = sample(0.2);
+  const old = sample(0.8);
+  assert.ok(old[3].y < young[3].y);
+  assert.ok(old[1].x < young[1].x && old[2].x > young[2].x);
+  assert.ok(old[0].opacity < young[0].opacity);
 });
 
 test('parseColorRgb handles hex, shorthand hex, rgb(), rgba(), and falls back cleanly', () => {

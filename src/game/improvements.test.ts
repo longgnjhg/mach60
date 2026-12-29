@@ -5430,9 +5430,9 @@ test('board active mask hash, adaptive frame pacing, and multi-frame renderer sc
   );
 });
 
-test('particle and practice sparkle effects scale cleanly to 0.4x size and 0.4x count', () => {
+test('particle and practice sparkle effects scale cleanly to 0.4x size and 0.25x count', () => {
   assert.equal(PARTICLE_SIZE_MULTIPLIER, 0.4);
-  assert.equal(PARTICLE_COUNT_MULTIPLIER, 0.4);
+  assert.equal(PARTICLE_COUNT_MULTIPLIER, 0.25);
 
   assert.ok(Math.abs(computeScaledParticleSize(12) - 4.8) < 1e-9);
   assert.equal(computeScaledParticleSize(-5), 0);
@@ -5442,8 +5442,8 @@ test('particle and practice sparkle effects scale cleanly to 0.4x size and 0.4x 
   assert.equal(computeParticleSpawnStride('reduced'), 4);
   assert.equal(computeParticleSpawnStride('off'), 0);
 
-  assert.equal(computeScaledEffectCount(16), 6);
-  assert.equal(computeScaledEffectCount(4), 2);
+  assert.equal(computeScaledEffectCount(16), 4);
+  assert.equal(computeScaledEffectCount(4), 1);
   assert.equal(computeScaledEffectCount(2), 1);
   assert.equal(computeScaledEffectCount(0), 0);
   assert.equal(computeScaledEffectCount(Number.NaN), 0);

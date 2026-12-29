@@ -42,6 +42,39 @@ test('clear sparks open toward opposite tile corners and fade before the next re
   assert.deepEqual(sample(1, -1), { x: 50, y: 150, alpha: 0 });
 });
 
+test('line sparks fan across the match and bend out at both ends', () => {
+  const p = { x: 0, y: 0 };
+  for (const axis of ['h', 'v'] as const) {
+    const along = axis === 'h' ? 'x' : 'y';
+    const across = axis === 'h' ? 'y' : 'x';
+    const sample = (position: number, sign: number) =>
+      computeMatchSpark(p, p, 0.5, 50, sign, false, axis, position);
+    assert.ok(sample(-1, 1)[along] < sample(0, 1)[along]);
+    assert.ok(sample(1, 1)[along] > sample(0, 1)[along]);
+    assert.ok(sample(0, 1)[across] > 0 && sample(0, -1)[across] < 0);
+  }
+});
+
+test('large drops fly across each line without increasing the match budget', () => {
+  for (const axis of ['h', 'v'] as const) {
+    const cells = [2, 3, 4].map(n => axis === 'h' ? { row: 3, col: n } : { row: n, col: 3 });
+    for (const level of ['full', 'reduced', 'off'] as const) {
+      const vfx = new GameVfxState();
+      vfx.particleLevel = level;
+      vfx.spawnMatchBeams([{ cells, color: 'blue', spawnPos: cells[0], spawnSpecial: 'none' }], metrics);
+      vfx.ingestEffects(cells.map(cell => ({ ...cell, type: 'clear', color: 'blue' })), metrics, 0);
+      assert.equal(vfx.activeParticleCount, level === 'full' ? 33 : level === 'reduced' ? 17 : 0);
+      const drops = vfx.particles.filter(p => p.active && p.candy);
+      assert.equal(drops.length, level === 'full' ? 6 : level === 'reduced' ? 3 : 0);
+      for (const p of drops) {
+        const x = Math.abs(p.vx);
+        const y = Math.abs(p.vy + p.gravity * 0.12);
+        assert.ok(axis === 'h' ? y > 2 * x : x > 2 * y);
+      }
+    }
+  }
+});
+
 test('forge sparks curve into the designated cell and share a single impact there', () => {
   const vfx = new GameVfxState();
   const cells = [0, 1, 2, 3].map(col => ({ row: 2, col }));
@@ -108,7 +141,7 @@ test('a match staggers its spray and keeps both candy tones at each density', ()
     const vfx = new GameVfxState();
     vfx.particleLevel = level;
     vfx.ingestEffects([2, 3, 4].map(col => ({ type: 'clear', row: 3, col, color: 'blue' })), metrics, 0);
-    assert.equal(vfx.activeParticleCount, level === 'full' ? 45 : 23);
+    assert.equal(vfx.activeParticleCount, level === 'full' ? 33 : 17);
     const drops = vfx.particles.filter(p => p.active && p.kind === 'jelly-droplet');
     assert.deepEqual(new Set(drops.map(p => p.color)), new Set([CANDY_PALETTE.blue.main, CANDY_PALETTE.blue.glow]));
     const visible = () => new Set(vfx.particles.filter(p => p.active && p.alpha > 0).map(p => p.kind));
@@ -120,6 +153,20 @@ test('a match staggers its spray and keeps both candy tones at each density', ()
     assert.ok(visible().has('star-burst') && !visible().has('glow-ember'));
     vfx.step(0.04, metrics);
     assert.ok(visible().has('glow-ember'));
+  }
+});
+
+test('simultaneous clears share a six-tile spray budget through twenty tiles', () => {
+  for (const level of ['full', 'reduced', 'off'] as const) {
+    const budget = level === 'full' ? 66 : level === 'reduced' ? 33 : 0;
+    for (const count of [6, 12, 20]) {
+      const vfx = new GameVfxState();
+      vfx.particleLevel = level;
+      vfx.ingestEffects(Array.from({ length: count }, (_, i) => ({
+        type: 'clear' as const, row: Math.floor(i / metrics.cols), col: i % metrics.cols, color: 'blue' as const,
+      })), metrics, 0);
+      assert.equal(vfx.activeParticleCount, budget);
+    }
   }
 });
 
@@ -165,7 +212,7 @@ test('clear jets and drops interleave even after unrelated particles have advanc
     vfx.particleLevel = level;
     vfx.spawnParticle(0, 0, 0, 0, 2, '#fff', 0.5, 'crumb');
     vfx.ingestEffects([2, 3, 4].map(col => ({ type: 'clear', row: 3, col, color: 'red' })), metrics, 0);
-    assert.equal(vfx.activeParticleCount - 1, level === 'full' ? 45 : 23);
+    assert.equal(vfx.activeParticleCount - 1, level === 'full' ? 33 : 17);
     for (const splash of vfx.juiceSplashes) {
       const drops = vfx.particles.filter(p => p.active && p.kind === 'jelly-droplet' &&
         Math.hypot(p.x - splash.x, p.y - splash.y) < metrics.cellSize * 0.5);

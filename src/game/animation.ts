@@ -9103,8 +9103,8 @@ export function computeAdaptiveFrameDelayMs(
 /** Global 0.4x scale multiplier applied to particle & practice-sparkle effect sizes. */
 export const PARTICLE_SIZE_MULTIPLIER = 0.4;
 
-/** Global 0.4x count multiplier applied to particle & practice-sparkle effect counts. */
-export const PARTICLE_COUNT_MULTIPLIER = 0.4;
+/** Global 0.25x count multiplier applied to particle & practice-sparkle effect counts. */
+export const PARTICLE_COUNT_MULTIPLIER = 0.25;
 
 /**
  * Scales a particle or ambient mote radius/size by PARTICLE_SIZE_MULTIPLIER (0.4x).
@@ -9127,7 +9127,7 @@ export function computeParticleSpawnStride(
 }
 
 /**
- * Scales a discrete particle/ambient/practice effect count by PARTICLE_COUNT_MULTIPLIER (0.4x).
+ * Scales a discrete particle/ambient/practice effect count by PARTICLE_COUNT_MULTIPLIER (0.25x).
  */
 export function computeScaledEffectCount(baseCount: number, minCount = 1): number {
   const safeBase = Number.isFinite(baseCount) ? Math.max(0, baseCount) : 0;

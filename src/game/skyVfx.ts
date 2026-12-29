@@ -868,48 +868,45 @@ export function drawSkySpokes(
   c.globalAlpha = alpha;
 }
 
-/**
- * Luminous energy particle cluster (adapted from vfx.ts) replacing opaque smoke clouds:
- * expanding soft ring, cooling orbiting motes with white-hot cores, a subtle flare streak,
- * and a crisp twinkling star glint. Multiplies caller's `globalAlpha` and restores it cleanly.
- */
+/** One feathered, top-lit billow per material, shared by all six silhouettes. */
+function smokeBillow(color: string) {
+  return sprite(`smoke:${color}`, 96, 96, ctx => {
+    const { shadow, mid, lit, rim } = smokeShadeRamp(parseColorRgb(color));
+    const fill = ctx.createRadialGradient(36, 28, 2, 48, 48, 48);
+    fill.addColorStop(0, `rgba(${rim},0.86)`);
+    fill.addColorStop(0.38, `rgba(${lit},0.8)`);
+    fill.addColorStop(0.66, `rgba(${mid},0.6)`);
+    fill.addColorStop(0.84, `rgba(${shadow},0.28)`);
+    fill.addColorStop(1, `rgba(${shadow},0)`);
+    ctx.fillStyle = fill;
+    ctx.fillRect(0, 0, 96, 96);
+  });
+}
+
+/** The crown lifts as the two shoulders spread and dissolve into separate wisps. */
 export function drawSkySmoke(c: Paint, r: number, color: string, u = 0, shape = 0): void {
   const alpha = c.globalAlpha;
   if (r <= 0.4 || alpha <= 0.01) return;
   const age = clamp01(Number.isFinite(u) ? u : 0);
-  const left = 1 - age;
-  const ease = 1 - Math.pow(1 - age, 2.2);
-  const tone = inferBlastTone(color);
-  const heat = sparkHeatColor(tone, left, color);
-  const seed = Math.abs(Number.isFinite(shape) ? shape : 0) * 1.618 + 0.7;
-
-  // 1. Soft expanding energy ripple ring
-  c.globalAlpha = clamp01(alpha * (0.68 - age * 0.28));
-  drawSkyRing(c, 0, 0, r * (0.36 + ease * 0.56), heat);
-
-  // 2. Three cooling luminous energy motes fanning gently outward
-  const moteScale = sparkScale(left);
-  for (let i = 0; i < 3; i++) {
-    const ang = seed + (i * TAU) / 3 + age * 0.55;
-    const dist = r * (0.14 + ease * (0.36 + (i % 2) * 0.14));
-    const moteR = Math.max(0.8, r * (0.28 + (i === 0 ? 0.08 : 0)) * Math.min(1.15, moteScale));
-    c.globalAlpha = clamp01(alpha * (0.78 + (i === 0 ? 0.16 : 0)));
-    drawSkyMote(c, Math.cos(ang) * dist, Math.sin(ang) * dist, moteR, color, heat);
-  }
-
-  // 3. Delicate lens flare streak while fresh
-  if (left > 0.32) {
-    const flareFade = clamp01((left - 0.32) / 0.68);
-    const flareLen = r * (0.55 + ease * 0.45);
-    c.globalAlpha = clamp01(alpha * flareFade * 0.72);
-    drawSkyStreak(c, 0, 0, seed * 0.5, -flareLen, flareLen, Math.max(1, r * 0.1 * flareFade), heat);
-  }
-
-  // 4. Crisp 8-point twinkle star glint
-  const starR = Math.max(0.8, r * (0.38 + 0.18 * (1 - age)) * Math.min(1.15, moteScale));
-  c.globalAlpha = clamp01(alpha * (0.85 * Math.min(1, left * 1.45)));
-  drawSkyStar(c, 0, 0, starR, seed + age * 0.9, heat);
-
+  const phase = (Number.isFinite(shape) ? shape : 0) * TAU / SMOKE_SHAPES;
+  const lean = Math.sin(phase + age * 1.8);
+  const spread = 0.32 + age * 0.38;
+  const puff = smokeBillow(color);
+  const billow = (x: number, y: number, size: number, opacity: number) => {
+    c.globalAlpha = alpha * opacity;
+    if (puff) {
+      c.drawImage(puff, (x - size) * r, (y - size) * r, size * r * 2, size * r * 2);
+    } else {
+      c.fillStyle = color;
+      c.beginPath();
+      c.arc(x * r, y * r, size * r, 0, TAU);
+      c.fill();
+    }
+  };
+  billow(0, 0.12, 0.84, 0.74 * (1 - age));
+  billow(-spread, 0.04 + lean * 0.14, 0.54 + 0.1 * Math.cos(phase), 0.66);
+  billow(spread, -0.04 - lean * 0.14, 0.54 - 0.1 * Math.cos(phase), 0.66);
+  billow(lean * 0.23, -0.24 - age * 0.38, 0.68, 0.88);
   c.globalAlpha = alpha;
 }
 
