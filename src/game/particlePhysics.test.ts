@@ -25,6 +25,26 @@ test('candy trails rewind the flight and start over at a bounce', () => {
   assert.deepEqual(candyTrailOffset(100, 0, 800, 0.95, 1), candyTrailOffset(100, 0, 800, 0.95, 0.085));
 });
 
+test('a delayed droplet follows its trail at 30, 60 and 120 fps, including a long frame', () => {
+  for (const drag of [1, 0.956]) {
+    const sample = (fps: number) => {
+      const vfx = new GameVfxState();
+      vfx.spawnParticle(100, 125, 200, -175, 8, '#fff', 0.6, 'jelly-droplet',
+        { gravity: 700, drag, delay: 0.035, keepAll: true });
+      for (let i = 0; i < fps / 10; i++) vfx.step(1 / fps);
+      return vfx.particles[0];
+    };
+    const ref = sample(10);
+    const tail = candyTrailOffset(ref.vx, ref.vy, ref.gravity, drag, ref.life);
+    assert.ok(Math.hypot(ref.x + tail.x - 100, ref.y + tail.y - 125) < 1e-8);
+    for (const fps of [30, 60, 120]) {
+      const p = sample(fps);
+      assert.ok(Math.hypot(ref.x - p.x, ref.y - p.y) < 1e-8);
+      assert.ok(Math.hypot(ref.vx - p.vx, ref.vy - p.vy) < 1e-8);
+    }
+  }
+});
+
 test('computeBubbleLifeState wobbles organically in flight and triggers a crisp pop-ring burst at end of life', () => {
   const mid = computeBubbleLifeState(0.4, 0.22, 1.3);
   assert.equal(mid.isPopping, false);

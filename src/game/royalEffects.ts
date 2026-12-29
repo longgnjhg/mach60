@@ -2420,9 +2420,9 @@ export function renderRoyalEffects(
   }
 
   // 7. Blast fronts and cascade pulses
-  const overlap = 1 / Math.sqrt(Math.max(1, vfx.explosionBlooms.length));
   for (const bloom of vfx.explosionBlooms) {
     if (bloom.life < 0) continue;
+    const overlap = computeBloomExposure(bloom, vfx.explosionBlooms);
     const u = clamp(bloom.life / bloom.maxLife, 0, 1);
     const sCell = cellSize;
 
@@ -2443,14 +2443,26 @@ export function renderRoyalEffects(
       if (wave < 1 && vfx.particleLevel !== 'off' && !vfx.reducedMotion && !vfx.simplifiedParticles) {
         const count = vfx.particleLevel === 'full' ? 9 : 5;
         const sector = Math.PI * 2 / count;
-        ctx.rotate(bloom.x * 0.04 + bloom.y * 0.06 + wave * 0.48);
-        ctx.globalAlpha = (1 - wave * wave) * overlap;
+        // The shell stays on the hit radius. Its tips peel away in sequence
+        // and tumble under gravity instead of turning together like a wheel.
+        const phase = bloom.x * 0.04 + bloom.y * 0.06;
+        const turn = phase + 0.22 * wave * (2 - wave);
+        ctx.rotate(turn);
         for (let i = 0; i < count; i++) {
+          const variation = Math.sin(phase + i * 2.4);
           const long = i % 3 === 0;
           const w = sCell * (long ? 0.15 : 0.09) * (1 - wave);
-          drawBurstArc(ctx, radius, w, sector * (0.46 - 0.32 * wave), bloom.color, '#fff');
-          const reach = radius + sCell * (long ? 0.62 : 0.36) * wave;
-          drawSprinkle(ctx, reach, 0, w * 0.46, i + 5 * wave, long ? '#ffb51a' : bloom.lightColor);
+          ctx.globalAlpha = (1 - wave * wave) * overlap;
+          drawBurstArc(ctx, radius, w, sector * (0.4 + 0.07 * variation - 0.29 * wave), bloom.color, '#fff');
+
+          const flight = Math.max(0, wave - 0.16 - 0.1 * variation);
+          const angle = turn + i * sector;
+          const fall = sCell * 0.65 * flight * flight;
+          const kick = sCell * flight * (1.5 - flight);
+          const x = radius + kick * (long ? 0.82 : 0.51) + fall * Math.sin(angle);
+          const y = kick * variation * 0.42 + fall * Math.cos(angle);
+          const tip = sCell * (long ? 0.064 : 0.047) * (1 - wave * wave);
+          drawSprinkle(ctx, x, y, tip, i + flight * (4 + variation * 3), long ? '#ffbd48' : bloom.lightColor);
           ctx.rotate(sector);
         }
       }
@@ -2466,7 +2478,7 @@ export function renderRoyalEffects(
       ctx.translate(bloom.x, bloom.y);
       ctx.globalAlpha = pulse * 0.6 * overlap;
       drawSkyGlow(ctx, 0, 0, bloom.radius * easeOut * 1.4, bloom.color);
-      ctx.globalAlpha = pulse * 0.9;
+      ctx.globalAlpha = pulse * 0.9 * overlap;
       drawSkyStar(ctx, 0, 0, sCell * (bloom.cascadeTier >= 3 ? 0.52 : 0.4) * pulse, 0.4 + u * 1.4, bloom.lightColor);
       ctx.restore();
       continue;
@@ -2491,6 +2503,29 @@ export function renderRoyalEffects(
   }
 }
 
+type Bloom = GameVfxState['explosionBlooms'][number];
+
+/** Share brightness only between nearby, live bursts. A spent ring can stay
+ * in the pool for its debris without dimming the next hit. */
+export function computeBloomExposure(bloom: Bloom, blooms: readonly Bloom[]): number {
+  let energy = 1;
+  for (const other of blooms) {
+    if (other === bloom || other.life < 0) continue;
+    const duration = other.explosionId !== undefined ? BLAST_WAVE_DURATION
+      : other.cascadeTier !== undefined ? other.maxLife / 1.65 : other.maxLife;
+    if (other.life >= duration) continue;
+    const dx = other.x - bloom.x;
+    const dy = other.y - bloom.y;
+    const reach = bloom.radius + other.radius;
+    if (reach <= 0) continue;
+    const proximity = 1 - (dx * dx + dy * dy) / (reach * reach);
+    if (proximity <= 0) continue;
+    const strength = Math.min(1, other.life / 0.035, (duration - other.life) / 0.12);
+    energy += proximity * proximity * strength;
+  }
+  return 1 / Math.sqrt(energy);
+}
+
 /** The glaze splits into arcs in the gaps between the miniature candies.
  * The slivers thin as they spread, leaving short, tumbling sprinkles. */
 function drawCandySplash(
@@ -2503,7 +2538,7 @@ function drawCandySplash(
   if (t >= 1) return;
   const { x, y, size, color, lightColor, glowColor, seed, isSpecialBurst } = splash;
   const expand = 1 - (1 - t) ** 3;
-  const flash = Math.max(0, 1 - t * 2.6);
+  const flash = splash.hasBlastCore ? 0 : Math.max(0, 1 - t * 2.6);
   const sector = Math.PI * 2 / count;
   const alpha = ctx.globalAlpha;
   ctx.save();
@@ -2541,6 +2576,7 @@ export function drawRoyalShockwave(
   ctx: CanvasRenderingContext2D,
   p: { x: number; y: number; size: number; rotation: number; alpha: number; color: string; secondaryColor: string },
   u: number,
+  simplified = false,
 ) {
   const safeU = clamp(u, 0, 1);
   const fade = clamp(p.alpha * (1 - safeU) ** 1.35, 0, 1);
@@ -2549,7 +2585,7 @@ export function drawRoyalShockwave(
   ctx.globalCompositeOperation = 'source-over';
   ctx.globalAlpha = Math.min(1, fade * 1.15);
   const radius = Math.max(4, p.size * computeShockwaveRippleEnvelope(safeU).outerRadiusScale);
-  if (p.size >= RAGGED_RING_SIZE) drawSkyShockwave(ctx, p.x, p.y, radius, 1 - safeU, p.color);
+  if (!simplified && p.size >= RAGGED_RING_SIZE) drawSkyShockwave(ctx, p.x, p.y, radius, 1 - safeU, p.color);
   else drawSkyRing(ctx, p.x, p.y, radius, p.color);
   ctx.restore();
 }
@@ -2558,6 +2594,7 @@ function drawCascadeWave(
   ctx: CanvasRenderingContext2D,
   p: GameVfxState['particles'][number],
   wave: number,
+  simplified: boolean,
 ) {
   const delay = 0.045 + wave * 0.065;
   if (p.life <= delay) return;
@@ -2571,7 +2608,7 @@ function drawCascadeWave(
     alpha: opacity * 0.68,
     color: p.color,
     secondaryColor: p.secondaryColor,
-  }, u);
+  }, u, simplified);
 }
 
 type PooledParticle = GameVfxState['particles'][number];
@@ -2599,8 +2636,8 @@ export function renderRoyalParticles(ctx: CanvasRenderingContext2D, vfx: GameVfx
       if (particlePass !== pass) continue;
       const u = p.life / p.maxLife;
       if (p.kind === 'shockwave-ring') {
-        if (p.cascadeWave !== undefined) drawCascadeWave(ctx, p, p.cascadeWave);
-        else drawRoyalShockwave(ctx, p, u);
+        if (p.cascadeWave !== undefined) drawCascadeWave(ctx, p, p.cascadeWave, vfx.simplifiedParticles);
+        else drawRoyalShockwave(ctx, p, u, vfx.simplifiedParticles);
       } else if (pass < 2) {
         drawSolidPiece(ctx, p, 1 - u);
       } else {

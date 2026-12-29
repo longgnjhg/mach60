@@ -7,7 +7,7 @@ import {
 } from './obstacleMotion';
 import { drawTargetFocus, drawImpactPips, type TargetGuide } from './targetGuide';
 import { drawComet, drawBurstArc } from './particleShapes';
-import { computeEmberTurbulence } from './particlePhysics';
+import { advanceParticleFlight, computeEmberTurbulence } from './particlePhysics';
 import { CandyShatter } from './candyShatter';
 import { BLAST_SMOKE_COLOR, blendHexColors, computeSmokeCurlStep, drawSkyCrystal, drawSkyGlow, drawSkyStar, drawSkyTrail } from './skyVfx';
 import {
@@ -594,6 +594,8 @@ interface ActiveSwapArc {
 }
 
 interface ActiveJuiceSplash {
+  /** The main explosion supplies the core light at impact. */
+  hasBlastCore?: boolean;
   /** Leave unset for small after-blasts without a matching droplet spray. */
   jetCount?: number;
   x: number;
@@ -3418,14 +3420,19 @@ export class GameVfxState {
             if (firstContact > 0 && this.particleLevel !== 'off' && !this.reducedMotion) {
               const heading = Math.atan2(eff.row - nearest.row, eff.col - nearest.col);
               const unit = metrics.cellSize;
-              for (let j = 0; j < 4; j++) {
-                const angle = heading + (j - 1.5) * 0.26 + (Math.random() - 0.5) * 0.14;
+              // Lay out the visible fan before sampling. Otherwise every fourth
+              // emission sends all the fragments off the same side of the blast.
+              const pair = this.particleLevel === 'full';
+              const side = (eff.row + eff.col) % 2 ? 1 : -1;
+              for (let j = 0; j < (pair ? 2 : 1); j++) {
+                const angle = heading + (pair ? side * (j ? 0.24 : -0.24) : 0) + (Math.random() - 0.5) * 0.12;
                 const speed = unit * (1.8 + Math.random() * 1.8);
+                const kind = j === 0 ? 'jelly-droplet' : side > 0 ? 'candy-shard' : 'sugar-crystal';
                 this.spawnParticle(
                   pt.x, pt.y, Math.cos(angle) * speed, Math.sin(angle) * speed - unit * 0.6,
-                  unit * (0.11 + Math.random() * 0.08), j < 2 ? pal.main : pal.light,
-                  0.36 + Math.random() * 0.19, j < 2 ? 'jelly-droplet' : j === 2 ? 'candy-shard' : 'sugar-crystal',
-                  { delay, gravity: unit * 8, drag: 0.945, secondaryColor: pal.light },
+                  unit * (0.11 + Math.random() * 0.08), j ? pal.light : pal.main,
+                  0.36 + Math.random() * 0.19, kind,
+                  { delay, gravity: unit * 8, drag: 0.945, secondaryColor: pal.light, keepAll: true },
                 );
               }
             }
@@ -3662,13 +3669,14 @@ export class GameVfxState {
 
         // Lush hero jelly juice splash + orbiting vibrant fruit splatter satellites on candy explosions
         const blastColor: CandyColor = eff.color ?? 'yellow';
-        this.spawnJuiceSplash(
+        const shell = this.spawnJuiceSplash(
           pt.x,
           pt.y,
           metrics.cellSize * Math.min(1.35, 0.84 + radius * 0.24),
           blastColor,
           true,
         );
+        if (shell) shell.hasBlastCore = true;
         // Small after-blasts crackle round the edge as the main one cools
         const satSplashes = this.simplifiedParticles || explosionIndices.length > 1 ? 0 : this.particleLevel === 'full' ? 4 : 3;
         for (let si = 0; si < satSplashes; si++) {
@@ -4116,22 +4124,10 @@ export class GameVfxState {
           const elapsed = Math.min(dt, p.life);
           p.prevX = p.x;
           p.prevY = p.y;
-          const d = p.drag === 1 ? 1 : Math.pow(p.drag, elapsed * 60);
-          p.vx *= d;
-          p.vy = p.vy * d + p.gravity * elapsed;
-          if (vortexStrength > 0 && (p.kind === 'glow-ember' || p.kind === 'star-burst')) {
-            const curl = computeParticleVortexCurl(
-              p.x,
-              p.y,
-              vortexCenterX,
-              vortexCenterY,
-              vortexStrength,
-            );
-            p.vx += curl.ax * elapsed;
-            p.vy += curl.ay * elapsed;
-          }
-          p.x += p.vx * elapsed;
-          p.y += p.vy * elapsed;
+          const curl = vortexStrength > 0 && (p.kind === 'glow-ember' || p.kind === 'star-burst')
+            ? computeParticleVortexCurl(p.x, p.y, vortexCenterX, vortexCenterY, vortexStrength)
+            : null;
+          advanceParticleFlight(p, elapsed, curl?.ax, curl?.ay);
           if (p.kind === 'glow-ember') {
             const turb = computeEmberTurbulence(this.time, p.life, i);
             p.x += turb.driftX * elapsed;
@@ -8938,7 +8934,7 @@ export function renderGameFrame(
   // 2a-shadow. Soft grounded ambient shadow silhouette so shaped boards float cleanly above the backdrop
   if (boardStaticCache) {
     ctx.drawImage(
-      boardStaticCache.shadowCanvas,
+      boardStaticCache.baseCanvas,
       originX - boardStaticCache.pad,
       originY - boardStaticCache.pad,
       boardStaticCache.logicalW,
@@ -8970,17 +8966,8 @@ export function renderGameFrame(
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    // The pre-rendered frame is always there; fever, low moves and mode auras glow on top of it
-    if (boardStaticCache?.bezelCanvas) {
-      ctx.drawImage(
-        boardStaticCache.bezelCanvas,
-        originX - boardStaticCache.pad,
-        originY - boardStaticCache.pad,
-        boardStaticCache.logicalW,
-        boardStaticCache.logicalH,
-      );
-    }
-    if (showFeverAura || lowMoves || modeAura || !boardStaticCache?.bezelCanvas) {
+    // The static rim shares the board shadow. Animated auras still draw above it.
+    if (showFeverAura || lowMoves || modeAura || !boardStaticCache) {
       let bezelAlpha = 1;
       if (showFeverAura) {
         if (vfx.feverIntensity >= 0.99) {
@@ -13178,7 +13165,7 @@ export function renderGameFrame(
     ctx.save();
     ctx.translate(originX, originY);
     if (!vfx.reducedMotion && vfx.particleLevel !== 'off') {
-      if (hit.splashFrom) drawSodaJet(ctx, hit.splashFrom, hit, cellSize, u);
+      if (hit.splashFrom) drawSodaJet(ctx, hit.splashFrom, hit, cellSize, u, false, vfx.simplifiedParticles);
       if (hit.remainingLayers === 0) {
         ctx.translate((hit.col + 0.5) * cellSize, (hit.row + 0.5) * cellSize);
         drawObstacleBreak(ctx, hit, cellSize, u, vfx.time, vfx.particleLevel === 'full');
@@ -14142,11 +14129,10 @@ interface CachedBoardLayers {
   logicalW: number;
   logicalH: number;
   tileSpritePad: number;
-  shadowCanvas: HTMLCanvasElement;
+  baseCanvas: HTMLCanvasElement;
   tilesCanvas: HTMLCanvasElement;
   evenTileCanvas: HTMLCanvasElement;
   oddTileCanvas: HTMLCanvasElement;
-  bezelCanvas: HTMLCanvasElement | null;
   perimeterEdges: BoardPerimeterEdge[];
   outline: OutlineCorner[][];
   topActiveRows: number[];
@@ -14253,10 +14239,10 @@ function ensureStaticBoardLayers(
   const logicalH = Math.ceil(rows * cellSize + pad * 2);
   const scale = 2;
 
-  const shadowCanvas = document.createElement('canvas');
-  shadowCanvas.width = logicalW * scale;
-  shadowCanvas.height = logicalH * scale;
-  const sctx = shadowCanvas.getContext('2d');
+  const baseCanvas = document.createElement('canvas');
+  baseCanvas.width = logicalW * scale;
+  baseCanvas.height = logicalH * scale;
+  const sctx = baseCanvas.getContext('2d');
 
   const tilesCanvas = document.createElement('canvas');
   tilesCanvas.width = logicalW * scale;
@@ -14322,8 +14308,8 @@ function ensureStaticBoardLayers(
 
   // Fill the small gaps where rounded tile corners meet, so the backdrop does not sparkle through
   const groutCanvas = document.createElement('canvas');
-  groutCanvas.width = shadowCanvas.width;
-  groutCanvas.height = shadowCanvas.height;
+  groutCanvas.width = baseCanvas.width;
+  groutCanvas.height = baseCanvas.height;
   const gctx = groutCanvas.getContext('2d');
   if (gctx) {
     gctx.scale(scale, scale);
@@ -14385,73 +14371,64 @@ function ensureStaticBoardLayers(
     }
   }
 
-  // Pre-render the 3-layer static outer bezel so normal frames draw it with 1 blit
-  let bezelCanvas: HTMLCanvasElement | null = null;
+  // These layers always share a transform and draw order. Reuse the shadow
+  // surface so the rim needs neither a second board-sized canvas nor a blit.
   if (vTheme.boardOuterGlow && perimeterEdges.length > 0) {
-    bezelCanvas = document.createElement('canvas');
-    bezelCanvas.width = logicalW * scale;
-    bezelCanvas.height = logicalH * scale;
-    const bctx = bezelCanvas.getContext('2d');
-    if (bctx) {
-      bctx.scale(scale, scale);
-      bctx.lineCap = 'round';
-      bctx.lineJoin = 'round';
+    sctx.lineCap = 'round';
+    sctx.lineJoin = 'round';
 
-      const traceCached = (outset: number) =>
-        traceCellOutline(bctx, outline, pad, pad, outset + tileOverhang, BOARD_OUTLINE_RADIUS);
+    const traceCached = (outset: number) =>
+      traceCellOutline(sctx, outline, pad, pad, outset + tileOverhang, BOARD_OUTLINE_RADIUS);
 
-      // Grounding outer bevel lip so the board cleanly separates from bright skies & dark backdrops
-      bctx.strokeStyle = vTheme.isDark ? 'rgba(2, 6, 23, 0.68)' : 'rgba(91, 20, 74, 0.28)';
-      bctx.lineWidth = 8;
-      traceCached(3.6);
-      bctx.stroke();
+    // Grounding outer bevel lip so the board cleanly separates from bright skies & dark backdrops
+    sctx.strokeStyle = vTheme.isDark ? 'rgba(2, 6, 23, 0.68)' : 'rgba(91, 20, 74, 0.28)';
+    sctx.lineWidth = 8;
+    traceCached(3.6);
+    sctx.stroke();
 
-      if (visualTheme === 'classic') {
-        const worldRimGrad = bctx.createLinearGradient(
-          pad,
-          pad,
-          pad + cols * cellSize,
-          pad + rows * cellSize,
-        );
-        if (levelTheme === 'lotus-honey') {
-          worldRimGrad.addColorStop(0, 'rgba(249, 168, 212, 0.96)');
-          worldRimGrad.addColorStop(0.32, 'rgba(253, 224, 71, 0.96)');
-          worldRimGrad.addColorStop(0.68, 'rgba(251, 146, 60, 0.94)');
-          worldRimGrad.addColorStop(1, 'rgba(244, 114, 182, 0.96)');
-        } else if (levelTheme === 'frost-berry') {
-          worldRimGrad.addColorStop(0, 'rgba(165, 243, 252, 0.96)');
-          worldRimGrad.addColorStop(0.34, 'rgba(125, 211, 252, 0.96)');
-          worldRimGrad.addColorStop(0.68, 'rgba(196, 181, 253, 0.96)');
-          worldRimGrad.addColorStop(1, 'rgba(110, 231, 183, 0.95)');
-        } else {
-          worldRimGrad.addColorStop(0, 'rgba(253, 230, 138, 0.96)');
-          worldRimGrad.addColorStop(0.32, 'rgba(251, 146, 60, 0.94)');
-          worldRimGrad.addColorStop(0.68, 'rgba(249, 168, 212, 0.95)');
-          worldRimGrad.addColorStop(1, 'rgba(253, 224, 71, 0.96)');
-        }
-        bctx.strokeStyle = worldRimGrad;
-        bctx.lineWidth = BOARD_RIM_WIDTH;
+    if (visualTheme === 'classic') {
+      const worldRimGrad = sctx.createLinearGradient(
+        pad,
+        pad,
+        pad + cols * cellSize,
+        pad + rows * cellSize,
+      );
+      if (levelTheme === 'lotus-honey') {
+        worldRimGrad.addColorStop(0, 'rgba(249, 168, 212, 0.96)');
+        worldRimGrad.addColorStop(0.32, 'rgba(253, 224, 71, 0.96)');
+        worldRimGrad.addColorStop(0.68, 'rgba(251, 146, 60, 0.94)');
+        worldRimGrad.addColorStop(1, 'rgba(244, 114, 182, 0.96)');
+      } else if (levelTheme === 'frost-berry') {
+        worldRimGrad.addColorStop(0, 'rgba(165, 243, 252, 0.96)');
+        worldRimGrad.addColorStop(0.34, 'rgba(125, 211, 252, 0.96)');
+        worldRimGrad.addColorStop(0.68, 'rgba(196, 181, 253, 0.96)');
+        worldRimGrad.addColorStop(1, 'rgba(110, 231, 183, 0.95)');
       } else {
-        bctx.strokeStyle = vTheme.boardOuterGlow;
-        bctx.lineWidth = BOARD_RIM_WIDTH;
+        worldRimGrad.addColorStop(0, 'rgba(253, 230, 138, 0.96)');
+        worldRimGrad.addColorStop(0.32, 'rgba(251, 146, 60, 0.94)');
+        worldRimGrad.addColorStop(0.68, 'rgba(249, 168, 212, 0.95)');
+        worldRimGrad.addColorStop(1, 'rgba(253, 224, 71, 0.96)');
       }
-
-      traceCached(BOARD_RIM_OUTSET);
-      bctx.stroke();
-
-      // Round the rim like a sugar tube: shaded inner side, bright highlight along the crest
-      bctx.strokeStyle = vTheme.isDark ? 'rgba(2, 6, 23, 0.34)' : 'rgba(112, 26, 92, 0.24)';
-      bctx.lineWidth = 1.8;
-      traceCached(1.2);
-      bctx.stroke();
-
-      bctx.strokeStyle = vTheme.isDark ? 'rgba(255, 255, 255, 0.58)' : 'rgba(255, 255, 255, 0.9)';
-      bctx.lineWidth = 1.5;
-      traceCached(BOARD_RIM_OUTSET + 0.9);
-      bctx.stroke();
+      sctx.strokeStyle = worldRimGrad;
+      sctx.lineWidth = BOARD_RIM_WIDTH;
     } else {
-      bezelCanvas = null;
+      sctx.strokeStyle = vTheme.boardOuterGlow;
+      sctx.lineWidth = BOARD_RIM_WIDTH;
     }
+
+    traceCached(BOARD_RIM_OUTSET);
+    sctx.stroke();
+
+    // Round the rim like a sugar tube: shaded inner side, bright highlight along the crest
+    sctx.strokeStyle = vTheme.isDark ? 'rgba(2, 6, 23, 0.34)' : 'rgba(112, 26, 92, 0.24)';
+    sctx.lineWidth = 1.8;
+    traceCached(1.2);
+    sctx.stroke();
+
+    sctx.strokeStyle = vTheme.isDark ? 'rgba(255, 255, 255, 0.58)' : 'rgba(255, 255, 255, 0.9)';
+    sctx.lineWidth = 1.5;
+    traceCached(BOARD_RIM_OUTSET + 0.9);
+    sctx.stroke();
   }
 
   cachedBoardLayers = {
@@ -14465,11 +14442,10 @@ function ensureStaticBoardLayers(
     logicalW,
     logicalH,
     tileSpritePad,
-    shadowCanvas,
+    baseCanvas,
     tilesCanvas,
     evenTileCanvas,
     oddTileCanvas,
-    bezelCanvas,
     perimeterEdges,
     outline,
     topActiveRows: computeTopActiveRows(grid),

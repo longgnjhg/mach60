@@ -262,6 +262,23 @@ export function computeSparkleTwinkle(
 }
 
 
+/** Integrate the same drag law as the candy trail, without allocating per particle.
+ * The acceleration is constant over this step, including any local vortex pull. */
+export function advanceParticleFlight(
+  p: { x: number; y: number; vx: number; vy: number; drag: number; gravity: number },
+  dt: number, ax = 0, ay = 0,
+): void {
+  const k = p.drag === 1 ? 0 : -60 * Math.log(Math.max(1e-6, p.drag));
+  const travel = k < 1e-5 ? dt : -Math.expm1(-k * dt) / k;
+  const fall = k < 1e-5 ? dt * dt / 2 : (dt - travel) / k;
+  const decay = 1 - k * travel;
+  const vertical = p.gravity + ay;
+  p.x += p.vx * travel + ax * fall;
+  p.y += p.vy * travel + vertical * fall;
+  p.vx = p.vx * decay + ax * travel;
+  p.vy = p.vy * decay + vertical * travel;
+}
+
 /** Rewind a short section of the flight from the current velocity. Drag is a
  * per-frame multiplier at 60 Hz. The tail stops at the last surface contact. */
 export function candyTrailOffset(

@@ -6,6 +6,8 @@
  * Nothing here owns state beyond sprite caches. Each call multiplies the caller's `globalAlpha`,
  * and draws plain shapes where there is no DOM to paint sprites on.
  */
+import type { ParticleDensity } from './graphics';
+
 type Paint = CanvasRenderingContext2D;
 type Rgb = readonly [number, number, number];
 
@@ -147,17 +149,25 @@ function sprite(
   return canvas;
 }
 
-/** Seamless noise around a circle: `u` is 0..1 round the ring. */
-function ringNoise(u: number, v: number, freq: number, seed: number): number {
-  const x = u * freq;
-  const x0 = Math.floor(x);
-  const y0 = Math.floor(v);
-  const fx = smooth(0, 1, x - x0);
-  const fy = smooth(0, 1, v - y0);
-  const at = (ix: number, iy: number) => noiseHash(seed + iy * 3.17, ix % freq) * 0.5 + 0.5;
-  const top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * fx;
-  const low = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * fx;
-  return top + (low - top) * fy;
+/** Adjacent pixels interpolate the same noise samples. Cache the small lattice
+ * for each pattern, including the first sample again at the seam. */
+function ringNoise(freq: number, seed: number) {
+  const rows: Float64Array[] = [];
+  const row = (y: number) => rows[y] ??= Float64Array.from(
+    { length: freq + 1 }, (_, x) => noiseHash(seed + y * 3.17, x % freq) * 0.5 + 0.5,
+  );
+  return (u: number, v: number) => {
+    const x = u * freq;
+    const x0 = Math.floor(x);
+    const y0 = Math.floor(v);
+    const fx = smooth(0, 1, x - x0);
+    const fy = smooth(0, 1, v - y0);
+    const a = row(y0);
+    const b = row(y0 + 1);
+    const top = a[x0] + (a[x0 + 1] - a[x0]) * fx;
+    const low = b[x0] + (b[x0 + 1] - b[x0]) * fx;
+    return top + (low - top) * fy;
+  };
 }
 
 /** Blends two hex/rgb colors by `t` in [0..1] and returns a `#rrggbb` string. */
@@ -173,27 +183,32 @@ const SHOCK_PX = 288;
 const SHOCK_FRONT = 0.86;
 const SHOCK_FRAMES = 5;
 let shockAlpha: Uint8ClampedArray[] | null = null;
+let shockRows = 0;
+const frontNoise = ringNoise(14, 2);
+const edgeNoise = ringNoise(37, 5);
+const streakNoise = ringNoise(64, 9);
+const shockNoise = ringNoise(22, 13);
+const shockDetail = ringNoise(48, 17);
 
 /** Opacity of a ragged energy ring, each frame eaten further away by the same noise. */
-function shockMaps(): Uint8ClampedArray[] {
-  if (shockAlpha) return shockAlpha;
+function shockMaps(endRow = SHOCK_PX): Uint8ClampedArray[] {
   const half = SHOCK_PX / 2;
-  const maps = Array.from({ length: SHOCK_FRAMES }, () => new Uint8ClampedArray(SHOCK_PX * SHOCK_PX));
-  for (let py = 0; py < SHOCK_PX; py++) {
+  const maps = shockAlpha ??= Array.from({ length: SHOCK_FRAMES }, () => new Uint8ClampedArray(SHOCK_PX * SHOCK_PX));
+  for (let py = shockRows; py < endRow; py++) {
     for (let px = 0; px < SHOCK_PX; px++) {
       const dx = (px + 0.5 - half) / half;
       const dy = (py + 0.5 - half) / half;
       const r = Math.hypot(dx, dy);
       if (r > 1 || r < 0.3) continue;
       const u = (Math.atan2(dy, dx) / TAU + 1) % 1;
-      const front = SHOCK_FRONT + (ringNoise(u, 0.5, 14, 2) - 0.5) * 0.07 + (ringNoise(u, 0.5, 37, 5) - 0.5) * 0.03;
+      const front = SHOCK_FRONT + (frontNoise(u, 0.5) - 0.5) * 0.07 + (edgeNoise(u, 0.5) - 0.5) * 0.03;
       const depth = front - r;
       if (depth < -0.06) continue;
-      const streak = 0.35 + ringNoise(u, r * 2.2, 64, 9) * 0.95;
+      const streak = 0.35 + streakNoise(u, r * 2.2) * 0.95;
       const line = depth < 0
         ? Math.exp(depth / 0.012)
         : 0.9 * Math.exp(-depth / 0.014) + 0.42 * Math.exp(-depth / 0.13) * streak;
-      const noise = ringNoise(u, r * 7, 22, 13) * 0.65 + ringNoise(u, r * 16, 48, 17) * 0.35;
+      const noise = shockNoise(u, r * 7) * 0.65 + shockDetail(u, r * 16) * 0.35;
       const strength = 255 * line * smooth(0.3, 0.45, r);
       for (let k = 0; k < SHOCK_FRAMES; k++) {
         const erosion = (k / (SHOCK_FRAMES - 1)) * 0.62;
@@ -201,7 +216,7 @@ function shockMaps(): Uint8ClampedArray[] {
       }
     }
   }
-  shockAlpha = maps;
+  shockRows = Math.max(shockRows, endRow);
   return maps;
 }
 
@@ -223,7 +238,13 @@ function shockFrame(color: string, frame: number): HTMLCanvasElement | null {
 /** Paints one pixel at a time: `at` gives colour and opacity (0 to 1) from the pixel's place in the sprite. */
 function paintPixels(c: Paint, w: number, h: number, at: (x: number, y: number) => readonly [Rgb, number] | null): void {
   const img = c.createImageData(w, h);
-  for (let y = 0; y < h; y++) {
+  paintRows(img, 0, h, at);
+  c.putImageData(img, 0, 0);
+}
+
+function paintRows(img: ImageData, start: number, end: number, at: (x: number, y: number) => readonly [Rgb, number] | null) {
+  const w = img.width;
+  for (let y = start; y < end; y++) {
     for (let x = 0; x < w; x++) {
       const px = at(x, y);
       if (!px) continue;
@@ -234,7 +255,6 @@ function paintPixels(c: Paint, w: number, h: number, at: (x: number, y: number) 
       img.data[i + 3] = 255 * clamp01(px[1]);
     }
   }
-  c.putImageData(img, 0, 0);
 }
 
 /** Position of a pixel in a square sprite: distance from the centre (1 at the edge) and turn (0 to 1). */
@@ -247,29 +267,35 @@ function polar(x: number, y: number, size: number): { r: number; turn: number } 
 const WAVE_PX = 256;
 /** Stages the wall of fire burns through, from a full incandescent front to trailing tongues. */
 const WAVE_FRAMES = 3;
-let waveHeat: Float32Array[] | null = null;
+// A 10-bit palette index lets all candy colours reuse the same heat maps.
+const HEAT_STEPS = 1024;
+let waveHeat: Uint16Array[] | null = null;
+let waveRows = 0;
+const waveNoise = ringNoise(18, 41);
+const reachNoise = ringNoise(30, 43);
+const heatNoise = ringNoise(40, 47);
 
 /** Wall of flame seen from above (from vfx.ts): a white-hot front with ragged tongues trailing in behind it. */
-function waveMaps(): Float32Array[] {
-  if (waveHeat) return waveHeat;
-  const maps = Array.from({ length: WAVE_FRAMES }, () => new Float32Array(WAVE_PX * WAVE_PX));
-  for (let y = 0; y < WAVE_PX; y++) {
+function waveMaps(endRow = WAVE_PX): Uint16Array[] {
+  const maps = waveHeat ??= Array.from({ length: WAVE_FRAMES }, () => new Uint16Array(WAVE_PX * WAVE_PX));
+  for (let y = waveRows; y < endRow; y++) {
     for (let x = 0; x < WAVE_PX; x++) {
       const { r, turn } = polar(x, y, WAVE_PX);
       if (r > 1 || r < 0.4) continue;
-      const depth = SHOCK_FRONT + (ringNoise(turn, 0.5, 18, 41) - 0.5) * 0.08 - r;
-      const reach = 0.1 + ringNoise(turn, 0.5, 30, 43) * 0.3;
+      const depth = SHOCK_FRONT + (waveNoise(turn, 0.5) - 0.5) * 0.08 - r;
+      const reach = 0.1 + reachNoise(turn, 0.5) * 0.3;
       const body = depth < 0 ? Math.exp(depth / 0.02) : clamp01(1 - depth / reach);
-      const heat = body * (0.45 + ringNoise(turn, r * 9, 40, 47) * 0.8);
+      const heat = body * (0.45 + heatNoise(turn, r * 9) * 0.8);
       for (let k = 0; k < WAVE_FRAMES; k++) {
         const erosion = k * 0.16;
         const h = heat * (1 - erosion * 0.45);
         if (h <= 0.01) continue;
-        maps[k][y * WAVE_PX + x] = clamp01(h * smooth(erosion - 0.08, erosion + 0.18, heat));
+        const intensity = clamp01(h * smooth(erosion - 0.08, erosion + 0.18, heat));
+        if (intensity > 0.01) maps[k][y * WAVE_PX + x] = Math.round(intensity * HEAT_STEPS);
       }
     }
   }
-  waveHeat = maps;
+  waveRows = Math.max(waveRows, endRow);
   return maps;
 }
 
@@ -279,14 +305,21 @@ const waveSprite = (color: string, frame: number) => sprite(`wave|${color}|${fra
   const base = rgbOf(color);
   const hotCore: Rgb = tone === 'cyan' ? [232, 253, 255] : tone === 'violet' ? [253, 232, 255] : [255, 240, 196];
   const outerTint: Rgb = tone === 'cyan' ? mix(base, [3, 105, 196], 0.55) : tone === 'violet' ? mix(base, [109, 24, 196], 0.55) : [234, 58, 12];
-  paintPixels(c, WAVE_PX, WAVE_PX, (x, y) => {
-    const h = heat[y * WAVE_PX + x];
-    if (h <= 0.01) return null;
+  // Pack RGBA once per shade, then copy one word per pixel in native byte order.
+  const rgba = new Uint8ClampedArray((HEAT_STEPS + 1) * 4);
+  for (let i = 1; i <= HEAT_STEPS; i++) {
+    const h = i / HEAT_STEPS;
     const bodyCol = mix(outerTint, base, smooth(0.14, 0.68, h));
     const finalCol = mix(bodyCol, hotCore, smooth(0.58, 1.02, h));
     const white = mix(finalCol, WHITE, smooth(0.8, 1.15, h) * 0.92);
-    return [white, clamp01(h * 1.38)];
-  });
+    rgba.set(white, i * 4);
+    rgba[i * 4 + 3] = 255 * h * 1.38;
+  }
+  const palette = new Uint32Array(rgba.buffer);
+  const img = c.createImageData(WAVE_PX, WAVE_PX);
+  const pixels = new Uint32Array(img.data.buffer);
+  for (let i = 0; i < heat.length; i++) pixels[i] = palette[heat[i]];
+  c.putImageData(img, 0, 0);
 }, large, LARGE_CAP);
 
 const VORTEX_PX = 192;
@@ -294,27 +327,42 @@ const VORTEX_PX = 192;
 const PRISM: readonly Rgb[] = ['#f43f5e', '#fb923c', '#facc15', '#22c55e', '#38bdf8', '#a855f7'].map(rgbOf);
 
 /** Light spiralling into a point: white inside, every candy colour round the rim. */
-const vortexSprite = () => sprite('vortex', VORTEX_PX, VORTEX_PX, (c) => {
-  paintPixels(c, VORTEX_PX, VORTEX_PX, (x, y) => {
+let vortexPixels: ImageData | null = null;
+let vortexRows = 0;
+const vortexNoise = ringNoise(9, 51);
+const vortexDetail = ringNoise(26, 53);
+function paintVortex(endRow = VORTEX_PX) {
+  const img = vortexPixels ??= new ImageData(VORTEX_PX, VORTEX_PX);
+  paintRows(img, vortexRows, endRow, (x, y) => {
     const { r, turn } = polar(x, y, VORTEX_PX);
     if (r > 1 || r < 0.12) return null;
     const u = (turn + 2 + Math.log(r) * 0.42) % 1;
-    const n = ringNoise(u, r * 5, 9, 51) * 0.55 + ringNoise(u, r * 15, 26, 53) * 0.45;
+    const n = vortexNoise(u, r * 5) * 0.55 + vortexDetail(u, r * 15) * 0.45;
     const heat = smooth(0.12, 0.26, r) * (1 - smooth(0.5, 1, r)) * (0.1 + smooth(0.3, 0.72, n) * 1.2);
     const at = u * PRISM.length;
     const hue = mix(PRISM[Math.floor(at)], PRISM[(Math.floor(at) + 1) % PRISM.length], at % 1);
     return [mix(hue, WHITE, (1 - smooth(0.2, 0.6, r)) * n), heat * 1.25];
   });
+  vortexRows = Math.max(vortexRows, endRow);
+  return img;
+}
+
+const vortexSprite = () => sprite('vortex', VORTEX_PX, VORTEX_PX, (c) => {
+  c.putImageData(paintVortex(), 0, 0);
+  vortexPixels = null;
+  vortexRows = 0;
 }, large, LARGE_CAP);
 
 const CLOUD_PX = 96;
+const sootNoise = ringNoise(14, 71);
+const sootDetail = ringNoise(28, 79);
 
 /** Soft soot mark left for a moment after a large blast. */
 const scorchSprite = () => sprite('scorch', CLOUD_PX, CLOUD_PX, (c) => {
   paintPixels(c, CLOUD_PX, CLOUD_PX, (x, y) => {
     const { r, turn } = polar(x, y, CLOUD_PX);
     if (r > 1) return null;
-    const n = ringNoise(turn, r * 4, 14, 71) * 0.65 + ringNoise(turn, r * 9, 28, 79) * 0.35;
+    const n = sootNoise(turn, r * 4) * 0.65 + sootDetail(turn, r * 9) * 0.35;
     const soot = smooth(0, 0.25, r) * (1 - smooth(0.45, 1, r)) * (0.35 + n * 0.9);
     return [SOOT, (soot + (1 - smooth(0, 0.65, r)) * 0.55) * 0.85];
   });
@@ -435,15 +483,35 @@ export interface WarmTone {
   glow: string;
 }
 
-/** The painting to do before the first blast, cut into pieces small enough to fit between frames. */
-export function skyWarmSteps(tones: readonly WarmTone[]): Array<() => void> {
-  const steps: Array<() => void> = [shockMaps, waveMaps, vortexSprite];
+type WarmLevel = ParticleDensity | 'low';
+
+/** Warm only the textures used at this density. Progress is shared with live draws:
+ * a blast partway through warm-up finishes the remaining rows exactly once. */
+export function skyWarmSteps(tones: readonly WarmTone[], level: WarmLevel = 'full'): Array<() => void> {
+  const steps: Array<() => void> = [];
+  if (level === 'off') return steps;
+  const rows = (size: number, paint: (endRow: number) => void) => {
+    for (let y = 0; y < size; y += 8) {
+      steps.push(() => paint(Math.min(y + 8, size)));
+    }
+  };
   const colors = [...new Set(tones.flatMap((t) => [t.main, t.light, t.glow]))];
-  for (const color of ['#ffffff', ...tones.map((t) => t.glow)]) {
-    for (let k = 0; k < SHOCK_FRAMES; k++) steps.push(() => { shockFrame(color, k); });
+  const glows = new Set(tones.map((t) => t.glow));
+  if (level !== 'low') {
+    rows(SHOCK_PX, shockMaps);
+    for (const color of new Set(['#ffffff', ...glows])) {
+      for (let k = 0; k < SHOCK_FRAMES; k++) steps.push(() => { shockFrame(color, k); });
+    }
   }
-  for (const { glow } of tones) {
-    for (let k = 0; k < WAVE_FRAMES; k++) steps.push(() => { waveSprite(glow, k); });
+  rows(VORTEX_PX, end => {
+    if (hasDom && !large.has('vortex')) paintVortex(end);
+  });
+  steps.push(vortexSprite);
+  if (level === 'full') {
+    rows(WAVE_PX, waveMaps);
+    for (const color of glows) {
+      for (let k = 0; k < WAVE_FRAMES; k++) steps.push(() => { waveSprite(color, k); });
+    }
   }
   for (const color of ['#ffffff', ...colors]) {
     steps.push(() => { glowSprite(color); moteSprite(color); starSprite(color); streakSprite(color); trailSprite(color); ringSprite(color); });
@@ -452,9 +520,9 @@ export function skyWarmSteps(tones: readonly WarmTone[]): Array<() => void> {
 }
 
 /** Runs the warm-up a step at a time. Returns a function that stops it. */
-export function warmSkyVfx(tones: readonly WarmTone[]): () => void {
-  if (!hasDom) return () => {};
-  const steps = skyWarmSteps(tones);
+export function warmSkyVfx(tones: readonly WarmTone[], level: WarmLevel = 'full'): () => void {
+  if (!hasDom || level === 'off') return () => {};
+  const steps = skyWarmSteps(tones, level);
   let timer = 0;
   const next = () => {
     const until = performance.now() + 4;

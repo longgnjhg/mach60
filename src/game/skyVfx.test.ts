@@ -95,6 +95,16 @@ test('the warm-up covers every tone in small steps and is safe without a DOM', (
   assert.doesNotThrow(() => warmSkyVfx([tone])());
 });
 
+test('warm-up skips unused sprite families and shares work across duplicate candy colours', () => {
+  const tone = { main: '#ef233c', light: '#ff8fa3', glow: '#ff4d6d' };
+  const count = (level: 'full' | 'reduced' | 'low' | 'off') => skyWarmSteps([tone], level).length;
+  assert.equal(count('off'), 0);
+  assert.ok(count('low') > 0);
+  assert.ok(count('low') < count('reduced'));
+  assert.ok(count('reduced') < count('full'));
+  assert.equal(skyWarmSteps([tone, tone]).length, count('full'));
+});
+
 test('layers too faint to see are not drawn, and a blast on a fire wave leaves out its widest ripple', () => {
   const arcs: number[] = [];
   const c = new Proxy({ globalAlpha: 1 } as Record<string, unknown>, {

@@ -1,4 +1,4 @@
-import { drawSkyGlow, drawSkyShockwave, drawSkyStar, drawSkyTrail } from './skyVfx';
+import { drawSkyGlow, drawSkyRing, drawSkyShockwave, drawSkyStar, drawSkyTrail } from './skyVfx';
 import type { GridPos } from './types';
 
 // Positions are measured in cells. The constant acceleration is the same
@@ -26,7 +26,7 @@ export function sodaFlight(from: GridPos, to: GridPos, u: number) {
 
 export function drawSodaJet(
   ctx: CanvasRenderingContext2D, from: GridPos, to: GridPos,
-  size: number, progress: number, preview = false,
+  size: number, progress: number, preview = false, simplified = false,
 ) {
   const t = preview ? progress : Math.min(1, progress * 1.55);
   ctx.save();
@@ -63,7 +63,9 @@ export function drawSodaJet(
     ctx.save();
     ctx.translate(end.x * size, end.y * size);
     ctx.globalAlpha *= 1 - u;
-    drawSkyShockwave(ctx, 0, 0, size * (0.13 + u * 0.54), 1 - u, '#67e8f9');
+    const radius = size * (0.13 + u * 0.54);
+    if (simplified) drawSkyRing(ctx, 0, 0, radius, '#67e8f9');
+    else drawSkyShockwave(ctx, 0, 0, radius, 1 - u, '#67e8f9');
     drawSkyStar(ctx, 0, 0, size * 0.42 * (1 - u), u * 0.6, '#a5f3fc');
     ctx.restore();
   }

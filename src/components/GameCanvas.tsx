@@ -2623,7 +2623,9 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
 
     const levelKey = `${level.id}|${level.sugarMode ?? ''}|${level.dailyDateKey ?? ''}|${level.customLevelId ?? ''}|${level.isRushMode ? level.name : ''}|${level.moves}|${level.layout.join('/')}`;
     // Paint the blast sprites ahead of time, so the first one does not stutter
-    useEffect(() => warmSkyVfx(Object.values(CANDY_PALETTE)), []);
+    const warmLevel = graphicsSettings.quality === 'low' && graphicsSettings.particleLevel === 'reduced'
+      ? 'low' : graphicsSettings.particleLevel;
+    useEffect(() => warmSkyVfx(Object.values(CANDY_PALETTE), warmLevel), [warmLevel]);
 
     useEffect(() => {
       resetSimulation(level);

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  BLAST_WAVE_DURATION,
   computeCandyContactShadow,
   computeCascadeEnergyVisuals,
   computeShockwaveRippleEnvelope,
@@ -11,7 +12,7 @@ import {
 import { applyGraphicsPreset, updateGraphicsSetting } from './graphics';
 import { collectBoardLights } from './boardLight';
 import { CANDY_PALETTE, GameVfxState } from './renderer';
-import { computeMatchSpark, renderRoyalEffects, renderRoyalParticles } from './royalEffects';
+import { computeBloomExposure, computeMatchSpark, renderRoyalEffects, renderRoyalParticles } from './royalEffects';
 
 const metrics = {
   cellSize: 50, originX: 20, originY: 100, rows: 7, cols: 7, boardWidth: 350, boardHeight: 350,
@@ -59,6 +60,30 @@ test('automatic simplification clears decorations, keeps blast feedback and hono
   vfx.applyGraphicsSettings(updateGraphicsSetting(auto, 'particleLevel', 'off'), true);
   vfx.ingestEffects([blast], metrics, 0);
   assert.equal(vfx.activeParticleCount, 0);
+});
+
+test('Battery Saver draws one soft ring at the same blast radius as a full shockwave', () => {
+  const draw = (preset: 'low' | 'high') => {
+    const vfx = new GameVfxState();
+    vfx.applyGraphicsSettings(applyGraphicsPreset(preset));
+    vfx.spawnParticle(100, 100, 0, 0, 250, '#ff4d6d', 0.5, 'shockwave-ring');
+    vfx.step(0.18, metrics);
+    let strokes = 0;
+    let radius = 0;
+    const ctx = {
+      save() {}, restore() {}, beginPath() {},
+      arc(_x: number, _y: number, r: number) { radius = r; },
+      stroke() { strokes++; },
+    } as unknown as CanvasRenderingContext2D;
+    renderRoyalParticles(ctx, vfx);
+    return { strokes, radius };
+  };
+  const low = draw('low');
+  const high = draw('high');
+  assert.ok(low.radius > 0);
+  assert.equal(low.radius, high.radius);
+  assert.equal(low.strokes, 1);
+  assert.equal(high.strokes, 2);
 });
 
 test('entrance sparkles follow the wave and reduced motion skips board flashes and shake', () => {
@@ -385,6 +410,40 @@ test('a forge gathers the pieces before emitting a single burst from the new can
   vfx.step(0.02, metrics);
   assert.equal(vfx.poppingCandies.length, 0);
   assert.ok(burst.some(p => p.alpha > 0));
+});
+
+test('only overlapping, visible blasts share brightness and the core flashes once', () => {
+  const vfx = new GameVfxState();
+  vfx.ingestEffects([{ type: 'explosion', row: 2, col: 2, radius: 1.6, color: 'green' }], metrics, 0);
+  assert.equal(vfx.juiceSplashes.filter(s => s.hasBlastCore).length, 1);
+  const base = vfx.explosionBlooms[0];
+  const exposure = (x: number, life: number) =>
+    computeBloomExposure(base, [base, { ...base, x, life, explosionId: 2 }]);
+  assert.equal(exposure(base.x, -0.01), 1);
+  assert.equal(exposure(base.x, BLAST_WAVE_DURATION), 1);
+  assert.equal(exposure(base.x + 2 * base.radius, 0.1), 1);
+  const close = exposure(base.x, 0.1);
+  const nearby = exposure(base.x + base.radius, 0.1);
+  assert.ok(close > 0 && close < nearby && nearby < 1);
+  assert.ok(exposure(base.x, BLAST_WAVE_DURATION - 0.001) > 0.99);
+});
+
+test('blast debris leaves each struck tile in a balanced fan even after unrelated emissions', () => {
+  for (const density of ['full', 'reduced'] as const) {
+    const vfx = new GameVfxState();
+    vfx.particleLevel = density;
+    vfx.spawnParticle(0, 0, 0, 0, 2, '#fff', 0.5, 'crumb');
+    vfx.ingestEffects([
+      { type: 'explosion', row: 3, col: 2, radius: 1.6, color: 'red' },
+      { type: 'clear', row: 3, col: 3, color: 'blue' },
+    ], metrics, 0);
+    const fan = vfx.particles.filter(p => p.active && p.x === 195 && p.y === 275 && !p.explosionId);
+    assert.equal(fan.length, density === 'full' ? 2 : 1);
+    const slopes = fan.map(p => (p.vy + metrics.cellSize * 0.6) / p.vx);
+    assert.ok(fan.every(p => p.vx > 0 && p.life < 0));
+    if (density === 'full') assert.ok(slopes[0] * slopes[1] < 0);
+    else assert.ok(Math.abs(slopes[0]) < 0.07);
+  }
 });
 
 test('wrapped candy fragments launch as the first expanding rim crosses their cell', () => {
