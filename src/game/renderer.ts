@@ -71,6 +71,8 @@ import {
   computeBerryJamGlaze,
   computeBlastSpeedLines,
   computeBoardActiveMaskHash,
+  computeBoardWaveDelay,
+  type ShuffleGlide,
   computeBoardCrystalSheenState,
   computeBubblegumBreath,
   computeCageLockPulse,
@@ -91,7 +93,9 @@ import {
   computeGalaxyGlazeTwinkle,
   computeSodaFizzState,
   computeSolidConfectionSheen,
+  computeFallAirMotion,
   computeFallMotionStreak,
+  MAX_FALL_VELOCITY,
   computeBoardFishDirectionTransform,
   computeBoardRimConduitState,
   computeFishJumpState,
@@ -185,6 +189,7 @@ import {
   stepCameraZoomSpring,
   lightningTravel,
   computeSwapArcState,
+  type SwapHandoff,
   swapDuration,
 } from './animation';
 import {
@@ -476,6 +481,7 @@ interface ActiveFlyer {
 }
 
 interface ActiveFlyerArrival {
+  objectiveId?: string;
   x: number;
   y: number;
   targetSize?: number;
@@ -575,6 +581,7 @@ interface ActiveSwapArc {
   glowB: string;
   cellSize: number;
   midBurstSpawned: boolean;
+  handoff?: SwapHandoff;
   isCombo?: boolean;
   life: number;
   maxLife: number;
@@ -2132,11 +2139,11 @@ export class GameVfxState {
     if (this.reducedMotion || this.particleLevel === 'off') return;
     const s = arc.cellSize;
     const delta = { row: (arc.by - arc.ay) / s, col: (arc.bx - arc.ax) / s };
-    const { lead, partner } = computeSwapArcState(0.5, { row: 0, col: 0 }, delta, arc.isCombo);
-    const heading = Math.atan2(partner.y - lead.y, partner.x - lead.x);
+    const { lead, partner } = computeSwapArcState(0.5, delta, { row: 0, col: 0 }, arc.isCombo);
+    const heading = Math.atan2(lead.y - partner.y, lead.x - partner.x);
     const count = this.particleLevel === 'reduced' ? 2 : arc.isCombo ? 4 : 3;
     for (const first of [true, false]) {
-      const pose = first ? partner : lead;
+      const pose = first ? lead : partner;
       const light = first ? arc.colorA : arc.colorB;
       const glow = first ? arc.glowA : arc.glowB;
       for (let i = 0; i < count; i++) {
@@ -2161,6 +2168,7 @@ export class GameVfxState {
     metrics: BoardMetrics,
     isCombo = false,
     initialProgress = 0,
+    handoff?: SwapHandoff,
   ): void {
     const ax = metrics.originX + (a.col + 0.5) * metrics.cellSize;
     const ay = metrics.originY + (a.row + 0.5) * metrics.cellSize;
@@ -2180,6 +2188,7 @@ export class GameVfxState {
       glowB: palB.glow,
       cellSize: metrics.cellSize,
       midBurstSpawned: false,
+      handoff,
       isCombo,
       life: initialProgress * duration,
       maxLife: duration + 0.055,
@@ -2574,6 +2583,7 @@ export class GameVfxState {
   }
 
   spawnBoardShuffleVortex(cx: number, cy: number, boardRadius: number): void {
+    if (this.reducedMotion || this.particleLevel === 'off') return;
     const safeR = Math.max(60, boardRadius);
     this.spawnParticle(cx, cy, 0, 0, safeR * 0.96, '#38bdf8', 0.58, 'shockwave-ring', {
       gravity: 0,
@@ -2698,6 +2708,7 @@ export class GameVfxState {
         opacity: CLEAR_TILE_FLASH_OPACITY,
       });
     }
+    if (this.reducedMotion || this.particleLevel === 'off') return;
     const mx = metrics.originX + ((a.col + b.col) * 0.5 + 0.5) * metrics.cellSize;
     const my = metrics.originY + ((a.row + b.row) * 0.5 + 0.5) * metrics.cellSize;
     const palA = colorA ? CANDY_PALETTE[colorA] : null;
@@ -2927,6 +2938,7 @@ export class GameVfxState {
   }
 
   spawnBoardEntranceSparkle(metrics: BoardMetrics): void {
+    if (this.reducedMotion || this.particleLevel === 'off') return;
     const specs = computeBoardEntranceSparkleSpec(metrics.cols, metrics.cellSize);
     const topY = metrics.originY + metrics.cellSize * 0.14;
     for (const sp of specs) {
@@ -2940,7 +2952,10 @@ export class GameVfxState {
         sp.color,
         sp.life,
         sp.isStar ? 'star-burst' : 'sugar-crystal',
-        { gravity: 150, drag: 0.93, secondaryColor: '#ffffff' },
+        {
+          gravity: 150, drag: 0.93, secondaryColor: '#ffffff',
+          delay: computeBoardWaveDelay(0, Math.floor(sp.colFrac * metrics.cols), metrics.rows, metrics.cols),
+        },
       );
     }
     this.boardFlash = Math.max(this.boardFlash, 0.08);
@@ -4268,33 +4283,37 @@ export class GameVfxState {
       return l.life < l.maxLife;
     });
 
-    // Coalesce simultaneous landings into a single stereo cue per frame.
-    // Advance objective & panel-to-board flyers and spawn synchronized arrival bursts
-    compactInPlace(this.flyers, (f) => {
-      f.life += dt;
-      if (f.life >= f.maxLife) {
-        const isBoardLanding = Boolean(f.panelToBoard || f.isMoveBonus);
-        this.flyerArrivals.push({
-          x: f.toX,
-          y: f.toY,
-          targetSize: isBoardLanding ? f.cellSize : f.targetSize,
-          lightColor: f.lightColor,
-          color: f.color,
-          isBoardLanding,
-          life: 0,
-          maxLife: isBoardLanding ? 0.46 : 0.4,
-        });
-        if (f.objectiveId) {
-          this.arrivedObjectiveIds.push(f.objectiveId);
-        }
-        return false;
-      }
-      return true;
-    });
-
     compactInPlace(this.flyerArrivals, (arr) => {
       arr.life += dt;
       return arr.life < arr.maxLife;
+    });
+
+    compactInPlace(this.flyers, (f) => {
+      f.life += dt;
+      if (f.life < f.maxLife) return true;
+
+      // Start at the actual contact time within this frame. Nearby arrivals
+      // at one well share a single burst, but every item still reports in.
+      const age = f.life - f.maxLife;
+      const isBoardLanding = Boolean(f.panelToBoard || f.isMoveBonus);
+      const maxLife = isBoardLanding ? 0.46 : 0.4;
+      if (f.objectiveId) this.arrivedObjectiveIds.push(f.objectiveId);
+      if (age >= maxLife) return false;
+      if (!isBoardLanding && f.objectiveId && this.flyerArrivals.some(
+        (arr) => arr.objectiveId === f.objectiveId && Math.abs(arr.life - age) < 0.2,
+      )) return false;
+      this.flyerArrivals.push({
+        x: f.toX,
+        y: f.toY,
+        objectiveId: f.objectiveId,
+        targetSize: isBoardLanding ? f.cellSize : f.targetSize,
+        lightColor: f.lightColor,
+        color: f.color,
+        isBoardLanding,
+        life: age,
+        maxLife,
+      });
+      return false;
     });
 
     compactInPlace(this.popups, (p) => {
@@ -8606,6 +8625,10 @@ export function renderGameFrame(
   motion?: {
     fallVelocities: ReadonlyMap<number, number>;
     slideVelocities: ReadonlyMap<number, number>;
+    shuffleGlides?: ReadonlyMap<number, ShuffleGlide>;
+    entryDelays?: ReadonlyMap<number, number>;
+    swapPair?: { a: GridPos; b: GridPos; progress: number } | null;
+    phase?: string;
   },
   moveGuide: MoveGuide | null = null,
   targetGuide: TargetGuide | null = null,
@@ -8716,12 +8739,13 @@ export function renderGameFrame(
   }
 
   // Smooth harmonic camera trauma shake + directional recoil impulse & subtle center micro-tilt
+  const cameraMotion = vfx.screenShakeEnabled && !vfx.reducedMotion;
   const camImpulse = computeCameraImpulse(
     vfx.trauma,
     vfx.time,
     vfx.kickX,
     vfx.kickY,
-    vfx.screenShakeEnabled,
+    cameraMotion,
   );
 
   const cascadeBreath = computeCascadeBreathZoom(
@@ -8729,8 +8753,8 @@ export function renderGameFrame(
     vfx.feverIntensity,
     vfx.time,
   );
-  const effectiveZoom = vfx.screenShakeEnabled ? vfx.camZoom * cascadeBreath.scale : 1;
-  const hasZoom = vfx.screenShakeEnabled && Math.abs(effectiveZoom - 1) > 0.0003;
+  const effectiveZoom = cameraMotion ? vfx.camZoom * cascadeBreath.scale : 1;
+  const hasZoom = cameraMotion && Math.abs(effectiveZoom - 1) > 0.0003;
   ctx.save();
   if (Math.abs(camImpulse.tiltRad) > 0.0002 || hasZoom) {
     const pivotX = width * 0.5;
@@ -10973,8 +10997,21 @@ export function renderGameFrame(
     isSelected: boolean;
   } | null = null;
 
-  for (let r = 0; r < grid.length; r++) {
-    for (let c = 0; c < grid[r].length; c++) {
+  // Draw the moving pair after its neighbours, with the held candy on top
+  // in all four directions. A rejected swap keeps the original slots.
+  const pair = motion?.swapPair;
+  const exchanging = motion?.phase === 'swapping';
+  const moving = pair ? (exchanging ? [pair.a, pair.b] : [pair.b, pair.a]) : null;
+  const lift = pair && exchanging && !vfx.reducedMotion ? Math.sin(pair.progress * Math.PI) ** 2 : 0;
+  for (let row = 0; row < grid.length + (moving ? 1 : 0); row++) {
+    const overlay = row === grid.length ? moving : null;
+    const count = overlay ? overlay.length : grid[row].length;
+    for (let col = 0; col < count; col++) {
+      const r = overlay ? overlay[col].row : row;
+      const c = overlay ? overlay[col].col : col;
+      if (!overlay && pair && (
+        (r === pair.a.row && c === pair.a.col) || (r === pair.b.row && c === pair.b.col)
+      )) continue;
       const cell = grid[r][c];
       if (!cell.active) continue;
 
@@ -11105,8 +11142,11 @@ export function renderGameFrame(
       }
 
       const candy = cell.candy;
-      const isSelected = selected?.row === r && selected?.col === c;
-      const isHovered = hovered?.row === r && hovered?.col === c && !isSelected;
+      const glide = motion?.shuffleGlides?.get(candy.id);
+      const entering = motion?.entryDelays?.has(candy.id);
+      const inTransit = overlay || glide || entering;
+      const isSelected = !inTransit && selected?.row === r && selected?.col === c;
+      const isHovered = !inTransit && hovered?.row === r && hovered?.col === c && !isSelected;
 
       if (isSelected) {
         topRenderCandy = {
@@ -11150,7 +11190,7 @@ export function renderGameFrame(
         const ant = computeDragAnticipation(selected, dragTarget, vfx.time);
         dragOffX = ant.partnerDx * cellSize;
         dragOffY = ant.partnerDy * cellSize;
-        dragScale = 1.065;
+        dragScale = ant.partnerScale;
         dragTilt = ant.partnerTilt;
       }
 
@@ -11216,9 +11256,9 @@ export function renderGameFrame(
         ? computeWinHop(winWave.life, Math.hypot(r - winCenterRow, c - winCenterCol))
         : null;
       const wrappedShake = wrappedShakeMap.get(r * 32 + c);
-      const breath = computeSpecialIdleBreath(vfx.time, r, c, candy.special);
+      const breath = computeSpecialIdleBreath(vfx.time, r, c, inTransit ? 'none' : candy.special);
       const idleWave =
-        candy.special === 'none' && Math.abs(candy.y - r) < 0.02
+        !inTransit && candy.special === 'none' && Math.abs(candy.y - r) < 0.02
           ? computeCandyIdleWave(vfx.time, r, c)
           : IDENTITY_IDLE_WAVE;
       const cx =
@@ -11311,11 +11351,12 @@ export function renderGameFrame(
       // Smoothly materialize candies emerging from this column's own top active portal
       // so falling pieces never float over empty inactive corners of shaped boards
       const colTopRow = topActiveRows[c] >= 0 ? topActiveRows[c] : 0;
-      const aboveTop = colTopRow - candy.y;
+      // Only incoming refills should fade or clip at the column entrance.
+      const aboveTop = overlay || glide ? 0 : colTopRow - candy.y;
       const dropAlpha = aboveTop > 0.15 ? Math.max(0, Math.min(1, 1 - (aboveTop - 0.15) * 1.15)) : 1;
       if (dropAlpha <= 0.02 || candy.scaleX <= 0.04 || candy.scaleY <= 0.04 || cueScale <= 0.04) continue;
 
-      const needsTopClip = candy.y < colTopRow - 0.02;
+      const needsTopClip = aboveTop > 0.02;
       const needsAlpha = dropAlpha < 0.99;
       if (needsTopClip || needsAlpha) {
         ctx.save();
@@ -11340,16 +11381,23 @@ export function renderGameFrame(
       // Soft grounded contact shadow that responds dynamically to elevation, vertical bounce & landing squash
       if (aboveTop <= 0.1 && !isCagedDragon) {
         const itemScale = candy.special === 'drop-target' ? 1 : CANDY_ITEM_SCALE;
-        const elevationCells =
-          Math.max(0, r - candy.y) - (candy.blastY ?? 0) - breath.bobY - idleWave.bobY + (isHovered && !armedBooster ? 0.08 : 0) + (winHop?.lift ?? 0);
-        const contactShadow = computeCandyContactShadow(elevationCells, candy.scaleX, candy.scaleY);
+        // A glide's height follows its arc even when traveling up the board.
+        const elevationCells = overlay
+          ? lift * (col === 1 ? 0.95 : 0.14)
+          : glide ? (1 - candy.scaleX) * 4
+          : Math.max(0, r - candy.y) - (candy.blastY ?? 0) - breath.bobY - idleWave.bobY +
+            (isHovered && !armedBooster ? 0.08 : 0) + (winHop?.lift ?? 0);
+        const contactShadow = (overlay && exchanging) || glide || entering
+          ? computeCandyContactShadow(elevationCells, 1, 1)
+          : computeCandyContactShadow(elevationCells, candy.scaleX, candy.scaleY);
+        const shadowSize = entering ? candy.scaleX : 1;
         const shadowY = originY + (candy.y + 0.5) * cellSize + blastOffY * 0.38 +
           hintOffY + dragOffY + (practiceMotion.dyRatio + (cuePose?.dy ?? 0)) * cellSize +
           cellSize * contactShadow.offsetYCells * itemScale;
-        const rx = cellSize * 0.28 * itemScale * hintScale * cueScale * (cuePose?.scaleX ?? 1) * contactShadow.radiusXScale;
-        const ry = cellSize * 0.078 * itemScale * cueScale * (cuePose?.scaleY ?? 1) * contactShadow.radiusYScale;
+        const rx = cellSize * 0.28 * itemScale * hintScale * cueScale * (cuePose?.scaleX ?? 1) * contactShadow.radiusXScale * shadowSize;
+        const ry = cellSize * 0.078 * itemScale * cueScale * (cuePose?.scaleY ?? 1) * contactShadow.radiusYScale * shadowSize;
         ctx.save();
-        ctx.globalAlpha = dropAlpha * (vTheme.isDark ? 0.36 : 0.18) * contactShadow.alphaScale;
+        ctx.globalAlpha = dropAlpha * (vTheme.isDark ? 0.36 : 0.18) * contactShadow.alphaScale * shadowSize;
         drawSoftContactShadow(ctx, cx, shadowY, rx, ry, vTheme.isDark ? '#020617' : '#1e1246');
         // Reflected candy colour hugs the floor during compression and lifts
         // with the spring. No separate landing particles or animation timer.
@@ -11365,8 +11413,13 @@ export function renderGameFrame(
         ctx.restore();
       }
 
-      // Orient the wake along the instantaneous velocity, including diagonal refills (disabled via SHOW_LIGHT_STREAKS).
+      // Apply the airborne pose only while drawing. Feeding it back into the
+      // scale spring would leave the candy stretched as it hits the floor.
       const vy = motion?.fallVelocities.get(candy.id);
+      const air = vy && !vfx.reducedMotion
+        ? computeFallAirMotion(vy, MAX_FALL_VELOCITY, c, vfx.time, Math.abs(r - candy.y))
+        : null;
+      // Orient the wake along the instantaneous velocity, including diagonal refills (disabled via SHOW_LIGHT_STREAKS).
       const streak = computeFallMotionStreak(candy.y, r, candy.scaleY, motion ? vy ?? 0 : undefined);
       if (SHOW_LIGHT_STREAKS && streak.alpha > 0.04 && !isCagedDragon && vfx.particleLevel !== 'off') {
         const vx = motion?.slideVelocities.get(candy.id) ?? 0;
@@ -11400,6 +11453,7 @@ export function renderGameFrame(
 
       const finalScaleX =
         candy.scaleX *
+        (air?.stretchX ?? 1) *
         hintScale *
         dragScale *
         hoverScale *
@@ -11412,6 +11466,7 @@ export function renderGameFrame(
         (wrappedShake?.scale ?? 1);
       const finalScaleY =
         candy.scaleY *
+        (air?.stretchY ?? 1) *
         hintScale *
         dragScale *
         hoverScale *
@@ -11438,6 +11493,8 @@ export function renderGameFrame(
       } else {
         const baseRotation =
           candy.rotation +
+          (glide ? Math.sign(c - glide.from.x || glide.from.y - r) * (1 - candy.scaleX) : 0) +
+          (air && !motion?.slideVelocities.has(candy.id) ? air.airTiltRad : 0) +
           hintTilt +
           dragTilt +
           breath.tilt +
@@ -12126,7 +12183,7 @@ export function renderGameFrame(
   // Draw selected candy on top with expressive elastic levitation, harmonic jelly breathing & radiant frame
   if (topRenderCandy) {
     const { candy, r, c } = topRenderCandy;
-    const selPulse = computeSelectionPulse(vfx.time);
+    const selPulse = computeSelectionPulse(vfx.time, dragTarget ? candy : undefined);
     const pulse = selPulse.glowAlpha;
     const scx = originX + (c + 0.5) * cellSize;
     const scy = originY + (r + 0.5) * cellSize;
@@ -14590,12 +14647,11 @@ function drawSwapWake(ctx: CanvasRenderingContext2D, arc: ActiveSwapArc, full: b
   const b = { row: (arc.by - arc.ay) / arc.cellSize, col: (arc.bx - arc.ax) / arc.cellSize };
   for (let i = 0; i < swapTrailA.length; i++) {
     const u = tail + (head - tail) * i / (swapTrailA.length - 1);
-    const pose = computeSwapArcState(u, a, b, arc.isCombo);
-    // The board swaps its slots before playback, so partner travels from A to B.
-    swapTrailA[i].x = arc.ax + pose.partner.x * arc.cellSize;
-    swapTrailA[i].y = arc.ay + pose.partner.y * arc.cellSize;
-    swapTrailB[i].x = arc.ax + pose.lead.x * arc.cellSize;
-    swapTrailB[i].y = arc.ay + pose.lead.y * arc.cellSize;
+    const pose = computeSwapArcState(u, b, a, arc.isCombo, arc.handoff);
+    swapTrailA[i].x = arc.ax + pose.lead.x * arc.cellSize;
+    swapTrailA[i].y = arc.ay + pose.lead.y * arc.cellSize;
+    swapTrailB[i].x = arc.ax + pose.partner.x * arc.cellSize;
+    swapTrailB[i].y = arc.ay + pose.partner.y * arc.cellSize;
   }
   const width = arc.cellSize * (arc.isCombo ? 0.21 : 0.14);
   const fade = Math.min(1, (arc.maxLife - arc.life) / 0.055);
@@ -14817,7 +14873,7 @@ export function renderFlyerOverlay(
   vfx: GameVfxState,
 ): void {
   ctx.clearRect(0, 0, width, height);
-if (vfx.flyers.length === 0 && vfx.flyerArrivals.length === 0 && vfx.toolProps.length === 0) return;
+  if (vfx.flyers.length === 0 && vfx.flyerArrivals.length === 0 && vfx.toolProps.length === 0) return;
 
   for (const fly of vfx.flyers) {
     if (fly.life < 0) continue;
@@ -14825,6 +14881,8 @@ if (vfx.flyers.length === 0 && vfx.flyerArrivals.length === 0 && vfx.toolProps.l
     const u = Math.min(1, fly.life / maxLife);
     const baseSize = Math.max(32, fly.cellSize || 52);
     const isPanelToBoard = Boolean(fly.panelToBoard || fly.isMoveBonus);
+    // With reduced motion, acknowledge the collection at the well itself.
+    if (vfx.reducedMotion && !isPanelToBoard) continue;
     const isFromTopPanel = isPanelToBoard && fly.fromY <= fly.toY;
     const hasKick = !isPanelToBoard && (fly.kickDuration ?? 0) > 0.001;
 
@@ -15337,6 +15395,13 @@ if (vfx.flyers.length === 0 && vfx.flyerArrivals.length === 0 && vfx.toolProps.l
       const easeA = 1 - Math.pow(1 - au, 2.3);
       const fadeA = Math.max(0, 1 - au);
       const wellScale = Math.max(0.72, Math.min(1.35, (arr.targetSize ?? 46) / 48));
+      if (vfx.reducedMotion && !arr.isBoardLanding) {
+        ctx.save();
+        drawBlurredCircle(ctx, arr.x, arr.y, 21 * wellScale, arr.lightColor,
+          0.35 * Math.sin(au * Math.PI) ** 2);
+        ctx.restore();
+        continue;
+      }
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       drawBlurredCircle(

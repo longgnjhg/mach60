@@ -16,6 +16,22 @@ const metrics = {
   cellSize: 50, originX: 20, originY: 100, rows: 7, cols: 7, boardWidth: 350, boardHeight: 350,
 };
 
+test('entrance sparkles follow the wave and reduced motion skips board flashes and shake', () => {
+  const vfx = new GameVfxState();
+  vfx.spawnBoardEntranceSparkle(metrics);
+  const sparks = vfx.particles.filter(p => p.active);
+  assert.ok(sparks.length > 1);
+  assert.ok(sparks[0].life > sparks[sparks.length - 1].life);
+
+  const still = new GameVfxState();
+  still.reducedMotion = true;
+  still.spawnBoardEntranceSparkle(metrics);
+  still.spawnBoardShuffleVortex(195, 275, 175);
+  assert.equal(still.activeParticleCount, 0);
+  assert.equal(still.boardFlash, 0);
+  assert.equal(still.trauma, 0);
+});
+
 test('clear sparks open toward opposite tile corners and fade before the next refill', () => {
   const p = { x: 75, y: 125 };
   const sample = (t: number, direction: number) => computeMatchSpark(p, p, t, 50, direction, false);
@@ -541,4 +557,24 @@ test('quiet fish retain the jump and bounce cue without trails or water sprays',
     assert.equal(cues, 2);
     assert.equal(vfx.fishes.length, 0);
   }
+});
+
+test('nearby catches share one burst per goal while reporting each collected item exactly once', () => {
+  const vfx = new GameVfxState();
+  vfx.ingestEffects([
+    { type: 'objective-fly', row: 3, col: 1, color: 'red', objectiveId: 'red' },
+    { type: 'objective-fly', row: 3, col: 2, color: 'red', objectiveId: 'red' },
+    { type: 'objective-fly', row: 3, col: 3, color: 'blue', objectiveId: 'blue' },
+  ], metrics, 48);
+  const firstDuration = vfx.flyers[0].maxLife;
+  vfx.step(firstDuration - 0.01, metrics);
+  assert.equal(vfx.flyerArrivals.length, 0);
+  vfx.step(0.02, metrics);
+  assert.ok(Math.abs(vfx.flyerArrivals[0].life - 0.01) < 1e-8);
+  vfx.step(0.18, metrics);
+  assert.deepEqual(vfx.flyerArrivals.map(a => a.objectiveId), ['red', 'blue']);
+  assert.deepEqual(vfx.drainArrivedObjectiveIds(), ['red', 'red', 'blue']);
+  vfx.step(0.42, metrics);
+  assert.equal(vfx.flyerArrivals.length, 0);
+  assert.deepEqual(vfx.drainArrivedObjectiveIds(), []);
 });

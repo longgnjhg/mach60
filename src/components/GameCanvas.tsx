@@ -11,7 +11,9 @@ import React, { useEffect, useImperativeHandle, useRef } from 'react';
 import {
   AMBIENT_BACKDROP_MULTIPLIER,
   ANIMATION_SPEED_SCALE,
+  BOARD_ENTRY_SECONDS,
   computeAutoPlayDelay,
+  computeBoardEntryPose,
   computeBoardWaveDelay,
   computeColumnCompressionWave,
   computeDragMagneticSnap,
@@ -19,7 +21,6 @@ import {
   computeDragReleaseImpulse,
   computeDragTargetCell,
   computeEntryDelayStep,
-  computeFallAirMotion,
   computeHoverSpringImpulse,
   computeLandingBounce,
   squashVelocity,
@@ -32,9 +33,12 @@ import {
   computeSpecialShockwavePush,
   computeSugarCrushStepSpec,
   computeSwapArcState,
+  computeSwapHandoff,
+  type SwapHandoff,
   computeShuffleGlide,
   computeSwapSettleSpring,
   planShuffleGlides,
+  SHUFFLE_GLIDE_SECONDS,
   type ShuffleGlide,
   swapDuration,
   PARTICLE_SIZE_MULTIPLIER,
@@ -498,10 +502,11 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       fallVelocities: Map<number, number>;
       slideVelocities: Map<number, number>;
       scaleVelocities: Map<number, { vx: number; vy: number }>;
+      /** Seconds until each arriving candy touches down, including its stagger. */
       entryDelays: Map<number, number>;
       shuffleGlides: Map<number, ShuffleGlide>;
       /** What a booster sets off once it reaches the board, and the seconds until then. */
-      pendingImpact: { wait: number; land: () => void } | null;
+      pendingImpact: { wait: number; hiddenCandyId?: number; land: () => void } | null;
       metrics: BoardMetrics;
       vfx: GameVfxState;
       phase: BoardPhase;
@@ -519,7 +524,14 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       queuedSwap: QueuedSwap | null;
       /** Speed of the board: above 1 while a queued swap waits for it to settle. */
       hurry: number;
-      swapPair: { a: GridPos; b: GridPos; progress: number; isCombo: boolean; rejectFlashed?: boolean } | null;
+      swapPair: {
+        a: GridPos;
+        b: GridPos;
+        progress: number;
+        isCombo: boolean;
+        handoff?: SwapHandoff;
+        rejectFlashed?: boolean;
+      } | null;
       pendingLightning: PendingLightning | null;
       pendingUfo: PendingUfo | null;
       pendingFish: PendingFish[];
@@ -738,7 +750,8 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       nodes.forEach((el) => {
         const id = el.dataset.objectiveId;
         if (!id) return;
-        const well = el.firstElementChild instanceof HTMLElement ? el.firstElementChild : el;
+        // The boss icon flinches on a hit. Its wrapper stays at the true destination.
+        const well = id !== 'boss-hp' && el.firstElementChild instanceof HTMLElement ? el.firstElementChild : el;
         const rect = well.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
           map.set(id, {
@@ -1437,15 +1450,16 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
           if (!piece) continue;
           piece.x = c;
           piece.y = r;
-          piece.scaleX = 0.01;
-          piece.scaleY = 0.01;
+          piece.scaleX = piece.scaleY = s.vfx.reducedMotion ? 1 : 0;
           piece.blastX = 0;
-          piece.blastY = -0.34;
+          piece.blastY = 0;
           piece.blastVx = 0;
           piece.blastVy = 0;
           s.fallVelocities.delete(piece.id);
           s.scaleVelocities.delete(piece.id);
-          s.entryDelays.set(piece.id, computeBoardWaveDelay(r, c, rows, cols));
+          if (!s.vfx.reducedMotion) {
+            s.entryDelays.set(piece.id, BOARD_ENTRY_SECONDS + computeBoardWaveDelay(r, c, rows, cols));
+          }
         }
       }
     };
@@ -1466,20 +1480,22 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       if (after.every(({ color }, i) => color === before[i].color)) return result;
       const rows = grid.length;
       const cols = grid[0]?.length ?? 0;
-      s.entryDelays.clear();
       s.shuffleGlides.clear();
       planShuffleGlides(before, after).forEach((from, i) => {
         const piece = pieces[i];
+        s.entryDelays.delete(piece.id);
         piece.blastX = piece.blastY = piece.blastVx = piece.blastVy = 0;
+        piece.scaleX = piece.scaleY = 1;
         s.scaleVelocities.delete(piece.id);
         const wait = computeBoardWaveDelay(piece.row, piece.col, rows, cols) * 0.5;
         if (from) {
           piece.x = from.col;
           piece.y = from.row;
+          if (from.row === piece.row && from.col === piece.col) return;
           s.shuffleGlides.set(piece.id, { from: { x: from.col, y: from.row }, time: -wait });
         } else {
-          piece.scaleX = piece.scaleY = 0.01;
-          s.entryDelays.set(piece.id, wait);
+          piece.scaleX = piece.scaleY = 0;
+          s.entryDelays.set(piece.id, BOARD_ENTRY_SECONDS + wait);
         }
       });
       return result;
@@ -1609,6 +1625,8 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       s.layoutGlide = null;
       s.metrics = computeLiveBoardMetrics(s.viewportW, s.viewportH, nextLevel.rows, nextLevel.cols);
       s.vfx.clearDynamic();
+      s.vfx.reducedMotion = typeof window !== 'undefined' &&
+        !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
       s.phase = 'falling';
       s.phaseTimer = 0;
       s.selected = null;
@@ -1794,6 +1812,8 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
         return;
       }
 
+      const held = s.selected?.row === a.row && s.selected.col === a.col;
+      const dragging = s.dragTarget?.row === b.row && s.dragTarget.col === b.col;
       s.selected = null;
       s.dragTarget = null;
       s.queuedSwap = null;
@@ -1808,6 +1828,21 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       const seededProgress = Number.isFinite(initialProgress)
         ? Math.max(0, Math.min(0.22, initialProgress))
         : 0;
+      const progress = valid ? seededProgress : seededProgress * 0.55;
+      let handoff: SwapHandoff | undefined;
+      if (held) {
+        const bounce = valid ? null : computeRevertBounceState(progress, a, b, 0.82, undefined, s.vfx.reducedMotion);
+        const start = bounce
+          ? { lead: bounce.pieceA, partner: bounce.pieceB }
+          : computeSwapArcState(progress, b, a, combo !== null, undefined, s.vfx.reducedMotion);
+        handoff = computeSwapHandoff(cellA.candy, cellB.candy, s.vfx.time, dragging, progress, start);
+      }
+      // The arc now owns the pose, including any pull that was held on release.
+      for (const candy of [cellA.candy, cellB.candy]) {
+        s.entryDelays.delete(candy.id);
+        candy.blastX = candy.blastY = candy.blastVx = candy.blastVy = candy.blastRotVel = 0;
+        s.scaleVelocities.delete(candy.id);
+      }
       soundEngine.playSwap(colToStereoPan((a.col + b.col) * 0.5, s.metrics.cols), {
         dx: b.col - a.col,
         dy: b.row - a.row,
@@ -1824,19 +1859,19 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
         swapCandiesInPlace(s.grid, a, b);
         s.gridVersion += 1;
         s.physicsActive = true;
-        s.vfx.spawnSwapArc(a, b, colorA, colorB, s.metrics, combo !== null, seededProgress);
+        s.vfx.spawnSwapArc(a, b, colorA, colorB, s.metrics, combo !== null, progress, handoff);
         s.turnMoveExecuted = true;
         s.swapsMade += 1;
         s.chocolateDamagedThisTurn = false;
         s.phase = 'swapping';
-        s.swapPair = { a, b, progress: seededProgress, isCombo: combo !== null };
+        s.swapPair = { a, b, progress, isCombo: combo !== null, handoff };
         const guided = activeStep?.swapFrom;
         const color = guided?.row === b.row && guided.col === b.col ? colorB : colorA;
         pendingTutorialSwapRef.current = { from: a, to: b, isCombo: combo !== null, shot, color };
       } else {
         s.physicsActive = true;
         s.phase = 'reverting';
-        s.swapPair = { a, b, progress: seededProgress * 0.55, isCombo: false };
+        s.swapPair = { a, b, progress, isCombo: false, handoff };
       }
       wakeLoopRef.current?.();
     };
@@ -2191,12 +2226,15 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
                 { duration: BOMB_FLIGHT_SECONDS },
               );
             }
-            // The cell waits empty for the bomb to fly in from the button, and then it pops up
-            painted.scaleX = painted.scaleY = 0.01;
-            s.entryDelays.set(painted.id, bombOrigin ? BOMB_FLIGHT_SECONDS : 0.01);
+            // Reveal the bomb on the flyer's clock, independent of the opening wave.
+            s.entryDelays.delete(painted.id);
+            painted.scaleX = painted.scaleY = 0;
             s.pendingImpact = {
               wait: bombOrigin ? BOMB_FLIGHT_SECONDS : 0,
+              hiddenCandyId: painted.id,
               land: () => {
+                painted.scaleX = painted.scaleY = s.vfx.reducedMotion ? 1 : 0.36;
+                if (!s.vfx.reducedMotion) s.scaleVelocities.set(painted.id, { vx: 9.4, vy: 9.4 });
                 soundEngine.playSpecialCreate('color-bomb');
                 s.vfx.punchCameraZoom('color-bomb', 0.85);
                 s.vfx.spawnSpecialBirthBurst(target.row, target.col, painted.color, painted.special, s.metrics);
@@ -2425,6 +2463,8 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
         }
         comebackPendingRef.current = false;
         Object.assign(s, snapshot, { completedObjectiveIds: new Set(completedObjectiveIds) });
+        s.entryDelays.clear();
+        s.shuffleGlides.clear();
         reservePieceIds(Math.max(0, ...s.grid.flat().map((cell) => cell.candy?.id ?? 0)));
         // A run that was still going settles anything left in mid-air.
         s.phase = shellState === 'gameover' ? 'ended' : 'falling';
@@ -3239,7 +3279,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
           if (
             hoveredPiece &&
             Math.abs(hoveredPiece.y - hoverCell.row) < 0.04 &&
-            !s.entryDelays.has(hoveredPiece.id)
+            !s.entryDelays.has(hoveredPiece.id) && !s.shuffleGlides.has(hoveredPiece.id)
           ) {
             const hDir = prevHover ? Math.sign(hoverCell.col - prevHover.col) : 0;
             const hImp = computeHoverSpringImpulse(hDir);
@@ -3279,16 +3319,8 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
         const threshold = Math.max(16, s.metrics.cellSize * 0.32);
         const dragDist = Math.hypot(dx, dy);
         const draggedPiece = s.grid[s.dragStart.cell.row]?.[s.dragStart.cell.col]?.candy;
-        const resetDragTargetPull = (pos: GridPos | null, instantZero = false) => {
-          if (!pos) return;
-          const prevTargetPiece = s.grid[pos.row]?.[pos.col]?.candy;
-          if (!prevTargetPiece) return;
-          if (instantZero) {
-            prevTargetPiece.blastX = 0;
-            prevTargetPiece.blastY = 0;
-          } else {
-            releasePieceWithSpring(prevTargetPiece);
-          }
+        const resetDragTargetPull = (pos: GridPos | null) => {
+          if (pos) releasePieceWithSpring(s.grid[pos.row]?.[pos.col]?.candy);
         };
         if (dragDist >= threshold) {
           const { row, col } = s.dragStart.cell;
@@ -3296,22 +3328,18 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
             ? Math.hypot(draggedPiece.blastX ?? 0, draggedPiece.blastY ?? 0)
             : 0;
           const handoffProgress = Math.min(0.18, prePullMag * 0.72);
-          if (draggedPiece) {
-            draggedPiece.blastX = 0;
-            draggedPiece.blastY = 0;
-            draggedPiece.blastVx = 0;
-            draggedPiece.blastVy = 0;
-          }
-          resetDragTargetPull(s.dragTarget, true);
           let target: GridPos;
           if (Math.abs(dx) > Math.abs(dy)) {
             target = { row, col: col + (dx > 0 ? 1 : -1) };
           } else {
             target = { row: row + (dy > 0 ? 1 : -1), col };
           }
+          if (s.dragTarget && (s.dragTarget.row !== target.row || s.dragTarget.col !== target.col)) {
+            resetDragTargetPull(s.dragTarget);
+          }
           s.dragStart = null;
-          s.dragTarget = null;
           requestSwap({ row, col }, target, handoffProgress);
+          s.dragTarget = null;
         } else if (dragDist > 4) {
           const predicted = computeDragTargetCell(
             s.dragStart.cell,
@@ -3931,7 +3959,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       let guideVersion = -1;
       let guideTarget: GridPos | undefined;
       const objectiveCatchElCache = new Map<string, HTMLElement>();
-      const arrivedSeenScratch = new Set<string>();
+      const catchPulses = new WeakMap<HTMLElement, Animation>();
 
       /** Whether the last frame asked for the next one at once, so the gap shows the real speed. */
       let fullSpeed = false;
@@ -3975,6 +4003,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
         // Rush keeps its pace: its medals are set for it.
         s.hurry = stepHurry(s.hurry, s.queuedSwap !== null && !propsRef.current.level.isRushMode, dt);
         const animDt = Math.min(scaleAnimationDt(dt) * s.hurry, 0.045);
+        s.vfx.reducedMotion = reducedMotionMql?.matches ?? false;
 
         const state = propsRef.current.shellState;
         const curLevel = propsRef.current.level;
@@ -4123,7 +4152,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
           }
         }
 
-        // Arcade gravity-accelerated falling physics + symplectic elastic squash/stretch + 2-tier column cushion + blast spring-back
+        // Gravity, elastic squash, column compression and blast recovery.
         let anyFalling = false;
         let anyBlastMotion = false;
         let anyEntryAnim = false;
@@ -4138,8 +4167,6 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
           s.scaleVelocities.size > 0;
         if (needsPhysicsStep) {
           const rotDecayFactor = Math.exp(-11.5 * animDt);
-          const gravityAccel = 28.5;
-          const maxFallVel = 13.5;
           const kSpring = 185;
           const cDamp = 10.5;
           const kScale = 360;
@@ -4149,42 +4176,59 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
               const c = cell.candy;
               if (!c) continue;
 
+              if (s.pendingImpact?.hiddenCandyId === c.id) {
+                anyEntryAnim = true;
+                continue;
+              }
+
               const glide = s.shuffleGlides.get(c.id);
               if (glide) {
-                glide.time += simDt;
-                const step = computeShuffleGlide(glide.time, glide.from, { x: c.col, y: c.row });
+                glide.time = s.vfx.reducedMotion ? SHUFFLE_GLIDE_SECONDS : glide.time + simDt;
+                const step = computeShuffleGlide(glide.time, glide.from, { x: c.col, y: c.row }, s.metrics);
                 c.x = step.x;
                 c.y = step.y;
                 c.scaleX = c.scaleY = step.scale;
                 anyEntryAnim = true;
                 if (step.done) {
                   s.shuffleGlides.delete(c.id);
-                  s.scaleVelocities.set(c.id, { vx: 2.6, vy: -2.2 });
+                  if (!s.vfx.reducedMotion) s.scaleVelocities.set(c.id, { vx: 2.6, vy: -2.2 });
                 }
                 continue;
               }
 
-              // Staggered diagonal wave board deal-in with crisp spring pop & drop-in settle
+              // Sample the whole descent before handing off to the landing spring.
               const entryDelay = s.entryDelays.get(c.id);
               if (entryDelay !== undefined) {
-                const nextDelay = computeEntryDelayStep(entryDelay, rawDt);
+                const nextDelay = s.vfx.reducedMotion ? 0 : computeEntryDelayStep(entryDelay, rawDt);
+                const pose = computeBoardEntryPose(nextDelay);
+                c.scaleX = pose.scaleX;
+                c.scaleY = pose.scaleY;
+                c.blastY = pose.offsetY;
+                anyEntryAnim = true;
                 if (nextDelay > 0) {
                   s.entryDelays.set(c.id, nextDelay);
-                  c.scaleX = 0.01;
-                  c.scaleY = 0.01;
-                  anyEntryAnim = true;
-                  continue;
+                } else {
+                  s.entryDelays.delete(c.id);
+                  if (!s.vfx.reducedMotion) {
+                    const bounce = computeLandingBounce(0.55);
+                    s.scaleVelocities.set(c.id, { vx: bounce.scaleVx, vy: bounce.scaleVy });
+                    c.blastVy = bounce.dipVy;
+                  }
                 }
-                s.entryDelays.delete(c.id);
-                c.scaleX = 0.36;
-                c.scaleY = 0.36;
-                s.scaleVelocities.set(c.id, { vx: 9.4, vy: 9.4 });
-                c.blastY = -0.34;
-                c.blastVy = 2.6;
-                anyEntryAnim = true;
+                continue;
               }
 
-              // Symplectic damped harmonic spring recovery for buttery elastic candy bounce (0.8x animDt)
+              // The swap sets both poses directly. Do not accumulate spring velocity underneath it.
+              const pair = s.swapPair;
+              if (pair && ((pair.a.row === c.row && pair.a.col === c.col) ||
+                (pair.b.row === c.row && pair.b.col === c.col))) continue;
+              // A stationary finger should hold the same pose between pointer events.
+              if (s.phase === 'idle' && s.dragStart && s.dragTarget &&
+                (s.dragStart.candyId === c.id || (s.dragTarget.row === c.row && s.dragTarget.col === c.col))) {
+                anyBlastMotion = true;
+                continue;
+              }
+              // Recover from scale impulses independently of the airborne pose.
               const sv = s.scaleVelocities.get(c.id);
               if (
                 sv ||
@@ -4221,7 +4265,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
                 }
               }
 
-              // Symplectic spring-damped blast & landing micro-rebound displacement (0.8x animDt)
+              // Spring-damped blast and landing displacement.
               let bx = c.blastX ?? 0;
               let by = c.blastY ?? 0;
               let bvx = c.blastVx ?? 0;
@@ -4288,7 +4332,9 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
                     }
                   } else {
                     s.slideVelocities.set(c.id, slide.vx);
-                    c.rotation += (slide.tiltRad - c.rotation) * (1 - Math.exp(-simDt * 24));
+                    if (!s.vfx.reducedMotion) {
+                      c.rotation += (slide.tiltRad - c.rotation) * (1 - Math.exp(-simDt * 24));
+                    }
                     anyFalling = true;
                   }
                 } else {
@@ -4300,12 +4346,11 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
                     c.row,
                     s.fallVelocities.get(c.id) ?? 2.8,
                     simDt,
-                    gravityAccel,
-                    maxFallVel,
                   );
                   c.y = fall.y;
                   if (fall.landed) {
                     s.fallVelocities.delete(c.id);
+                    if (s.vfx.reducedMotion) continue;
                     const impact = fall.impactNorm * 0.9;
                     // A diagonal drop can touch down before its horizontal spring settles.
                     const contactCol = c.x;
@@ -4349,16 +4394,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
                     }
                   } else {
                     s.fallVelocities.set(c.id, fall.velocity);
-                    const air = computeFallAirMotion(
-                      fall.velocity, maxFallVel, c.col, s.vfx.time, Math.abs(c.row - fall.y),
-                    );
-                    const blend = 1 - Math.exp(-simDt * 24);
-                    c.scaleX = c.scaleX + (air.stretchX - c.scaleX) * blend;
-                    c.scaleY = c.scaleY + (air.stretchY - c.scaleY) * blend;
-                    if (!s.slideVelocities.has(c.id)) {
-                      c.rotation += (air.airTiltRad - c.rotation) * blend;
-                    }
-                    if (c.special !== 'none' && fall.velocity > 5.5 && Math.random() < simDt * 14) {
+                    if (!s.vfx.reducedMotion && c.special !== 'none' && fall.velocity > 5.5 && Math.random() < simDt * 14) {
                       const sx = s.metrics.originX + (c.x + 0.5) * s.metrics.cellSize;
                       const sy = s.metrics.originY + (c.y + 0.5) * s.metrics.cellSize;
                       s.vfx.spawnSpecialFallSpark(sx, sy, c.color);
@@ -4396,73 +4432,43 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
           const { a, b, isCombo } = s.swapPair;
           const candyAtA = s.grid[a.row][a.col].candy;
           const candyAtB = s.grid[b.row][b.col].candy;
-          const arcState = computeSwapArcState(u, a, b, isCombo);
-
-          if (candyAtA) {
-            candyAtA.x = arcState.lead.x;
-            candyAtA.y = arcState.lead.y;
-            candyAtA.scaleX = arcState.lead.scaleX;
-            candyAtA.scaleY = arcState.lead.scaleY;
-            candyAtA.rotation = arcState.lead.rotation;
-          }
-          if (candyAtB) {
-            candyAtB.x = arcState.partner.x;
-            candyAtB.y = arcState.partner.y;
-            candyAtB.scaleX = arcState.partner.scaleX;
-            candyAtB.scaleY = arcState.partner.scaleY;
-            candyAtB.rotation = arcState.partner.rotation;
-          }
+          // Slots were exchanged at launch. Keep the picked-up piece in front.
+          const arc = computeSwapArcState(u, b, a, isCombo, s.swapPair.handoff, s.vfx.reducedMotion);
+          if (candyAtB) Object.assign(candyAtB, arc.lead);
+          if (candyAtA) Object.assign(candyAtA, arc.partner);
           if (u >= 1) {
-            const settle = computeSwapSettleSpring(a, b, isCombo);
-            if (candyAtA) {
-              candyAtA.x = a.col;
-              candyAtA.y = a.row;
-              candyAtA.scaleX = 1;
-              candyAtA.scaleY = 1;
-              candyAtA.rotation = 0;
-              candyAtA.blastX = 0;
-              candyAtA.blastY = 0;
-              candyAtA.blastVx = settle.leadBlastVx;
-              candyAtA.blastVy = settle.leadBlastVy;
-              s.scaleVelocities.set(candyAtA.id, {
-                vx: settle.leadScaleVx,
-                vy: settle.leadScaleVy,
-              });
+            const settle = computeSwapSettleSpring(b, a, isCombo);
+            if (candyAtB && !s.vfx.reducedMotion) {
+              candyAtB.blastVx = settle.leadBlastVx;
+              candyAtB.blastVy = settle.leadBlastVy;
+              s.scaleVelocities.set(candyAtB.id, { vx: settle.leadScaleVx, vy: settle.leadScaleVy });
             }
-            if (candyAtB) {
-              candyAtB.x = b.col;
-              candyAtB.y = b.row;
-              candyAtB.scaleX = 1;
-              candyAtB.scaleY = 1;
-              candyAtB.rotation = 0;
-              candyAtB.blastX = 0;
-              candyAtB.blastY = 0;
-              candyAtB.blastVx = settle.partnerBlastVx;
-              candyAtB.blastVy = settle.partnerBlastVy;
-              s.scaleVelocities.set(candyAtB.id, {
-                vx: settle.partnerScaleVx,
-                vy: settle.partnerScaleVy,
-              });
+            if (candyAtA && !s.vfx.reducedMotion) {
+              candyAtA.blastVx = settle.partnerBlastVx;
+              candyAtA.blastVy = settle.partnerBlastVy;
+              s.scaleVelocities.set(candyAtA.id, { vx: settle.partnerScaleVx, vy: settle.partnerScaleVy });
             }
             if (pendingTutorialSwapRef.current) celebratePracticeSwap(pendingTutorialSwapRef.current);
-            // Subtle gelatin micro-ripple radiating from the settled swap to resting neighbors
-            const midRow = (a.row + b.row) * 0.5;
-            const midCol = (a.col + b.col) * 0.5;
-            const minR = Math.max(0, Math.floor(midRow - 1.5));
-            const maxR = Math.min(s.grid.length - 1, Math.ceil(midRow + 1.5));
-            const minC = Math.max(0, Math.floor(midCol - 1.5));
-            const maxC = Math.min((s.grid[0]?.length ?? 1) - 1, Math.ceil(midCol + 1.5));
-            for (let nr = minR; nr <= maxR; nr++) {
-              for (let nc = minC; nc <= maxC; nc++) {
-                if ((nr === a.row && nc === a.col) || (nr === b.row && nc === b.col)) continue;
-                const neighbor = s.grid[nr]?.[nc]?.candy;
-                if (!neighbor || Math.abs(neighbor.y - nr) > 0.05) continue;
-                const imp = computeNeighborRipple(nc - midCol, nr - midRow, 1.8, isCombo ? 0.36 : 0.24);
-                if (!imp) continue;
-                neighbor.blastVx = (neighbor.blastVx ?? 0) + imp.dvx * 0.7;
-                neighbor.blastVy = (neighbor.blastVy ?? 0) + imp.dvy * 0.7;
-                neighbor.blastRotVel = (neighbor.blastRotVel ?? 0) + imp.rotKick * 0.65;
-                squashCandy(neighbor.id, imp.scaleKick * 0.75, -imp.scaleKick * 0.65);
+            if (!s.vfx.reducedMotion) {
+              // Subtle gelatin micro-ripple radiating from the settled swap to resting neighbors
+              const midRow = (a.row + b.row) * 0.5;
+              const midCol = (a.col + b.col) * 0.5;
+              const minR = Math.max(0, Math.floor(midRow - 1.5));
+              const maxR = Math.min(s.grid.length - 1, Math.ceil(midRow + 1.5));
+              const minC = Math.max(0, Math.floor(midCol - 1.5));
+              const maxC = Math.min((s.grid[0]?.length ?? 1) - 1, Math.ceil(midCol + 1.5));
+              for (let nr = minR; nr <= maxR; nr++) {
+                for (let nc = minC; nc <= maxC; nc++) {
+                  if ((nr === a.row && nc === a.col) || (nr === b.row && nc === b.col)) continue;
+                  const neighbor = s.grid[nr]?.[nc]?.candy;
+                  if (!neighbor || Math.abs(neighbor.y - nr) > 0.05) continue;
+                  const imp = computeNeighborRipple(nc - midCol, nr - midRow, 1.8, isCombo ? 0.36 : 0.24);
+                  if (!imp) continue;
+                  neighbor.blastVx = (neighbor.blastVx ?? 0) + imp.dvx * 0.7;
+                  neighbor.blastVy = (neighbor.blastVy ?? 0) + imp.dvy * 0.7;
+                  neighbor.blastRotVel = (neighbor.blastRotVel ?? 0) + imp.rotKick * 0.65;
+                  squashCandy(neighbor.id, imp.scaleKick * 0.75, -imp.scaleKick * 0.65);
+                }
               }
             }
             if (candyAtA && candyAtB) {
@@ -4960,7 +4966,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
           const { a, b } = s.swapPair;
           const candyA = s.grid[a.row][a.col].candy;
           const candyB = s.grid[b.row][b.col].candy;
-          const bounce = computeRevertBounceState(u, a, b, 0.82);
+          const bounce = computeRevertBounceState(u, a, b, 0.82, s.swapPair.handoff, s.vfx.reducedMotion);
 
           if (bounce.justImpacted && !s.swapPair.rejectFlashed) {
             s.swapPair.rejectFlashed = true;
@@ -4969,20 +4975,8 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
             s.vfx.punchCameraZoom('invalid-swap', 1);
             soundEngine.playInvalidSwap(colToStereoPan((a.col + b.col) * 0.5, curLevel.cols));
           }
-          if (candyA) {
-            candyA.x = bounce.pieceA.x;
-            candyA.y = bounce.pieceA.y;
-            candyA.scaleX = bounce.pieceA.scaleX;
-            candyA.scaleY = bounce.pieceA.scaleY;
-            candyA.rotation = bounce.pieceA.rotation;
-          }
-          if (candyB) {
-            candyB.x = bounce.pieceB.x;
-            candyB.y = bounce.pieceB.y;
-            candyB.scaleX = bounce.pieceB.scaleX;
-            candyB.scaleY = bounce.pieceB.scaleY;
-            candyB.rotation = bounce.pieceB.rotation;
-          }
+          if (candyA) Object.assign(candyA, bounce.pieceA);
+          if (candyB) Object.assign(candyB, bounce.pieceB);
           if (u >= 1) {
             // The recoil already ends at rest. Discard residual spring velocities.
             if (candyA) s.scaleVelocities.delete(candyA.id);
@@ -5878,7 +5872,6 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
         const guideHeld = s.selected !== null;
         if (lastGuideHeld && !guideHeld && !s.vfx.practiceNudge) s.vfx.practiceStartTime = s.vfx.time;
         lastGuideHeld = guideHeld;
-        s.vfx.reducedMotion = reducedMotionMql?.matches ?? false;
         // The board is stable during selection. Cache the four possible swaps
         // until a tap, a new hint, or the next board revision changes them.
         const ready = s.phase === 'idle' && !anyEntryAnim && !propsRef.current.armedBooster;
@@ -5967,11 +5960,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
           typeof document !== 'undefined' &&
           !(reducedMotionMql && reducedMotionMql.matches)
         ) {
-          arrivedSeenScratch.clear();
-          for (let i = 0; i < arrivedObjectiveIds.length; i++) {
-            const objId = arrivedObjectiveIds[i];
-            if (arrivedSeenScratch.has(objId)) continue;
-            arrivedSeenScratch.add(objId);
+          for (const objId of arrivedObjectiveIds) {
             let catchEl = objectiveCatchElCache.get(objId);
             if (!catchEl || !catchEl.isConnected) {
               const targetBtn = document.querySelector<HTMLElement>(
@@ -5989,16 +5978,20 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
                 catchEl = undefined;
               }
             }
-            catchEl?.animate?.(
+            if (!catchEl?.animate || catchPulses.get(catchEl)?.playState === 'running') continue;
+            // Ease each beat individually. Independent scale leaves the last-goal
+            // pulse and the boss's flinch free to animate their own transforms.
+            const pulse = catchEl.animate(
               [
-                { transform: 'scale(1, 1)', filter: 'brightness(1)' },
-                { transform: 'scale(1.26, 0.88)', filter: 'brightness(1.34)', offset: 0.24 },
-                { transform: 'scale(0.92, 1.12)', filter: 'brightness(1.12)', offset: 0.56 },
-                { transform: 'scale(1.06, 0.97)', filter: 'brightness(1.04)', offset: 0.8 },
-                { transform: 'scale(1, 1)', filter: 'brightness(1)' },
+                { scale: '1', filter: 'brightness(1)', easing: 'ease-out' },
+                { scale: '1.17 0.9', filter: 'brightness(1.23)', offset: 0.22, easing: 'ease-in-out' },
+                { scale: '0.95 1.08', filter: 'brightness(1.1)', offset: 0.5, easing: 'ease-in-out' },
+                { scale: '1.03 0.98', filter: 'brightness(1.03)', offset: 0.76, easing: 'ease-in-out' },
+                { scale: '1', filter: 'brightness(1)' },
               ],
-              { duration: 360, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+              { duration: 320 },
             );
+            catchPulses.set(catchEl, pulse);
           }
         }
         if (flyerCtx && flyerCanvas) {

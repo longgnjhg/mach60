@@ -19,6 +19,37 @@ test('a color the board did not have enough of has nowhere to come from', () => 
   assert.deepEqual(plan, [{ row: 0, col: 0 }, null]);
 });
 
+test('a shuffle keeps unchanged colors in place and untangles crossing trips', () => {
+  const red = (row: number, col: number) => ({ row, col, color: 'red' });
+  const before = [red(0, 6), red(1, 0), red(2, 2)];
+  const after = [red(0, 1), red(1, 5), red(2, 2)];
+  assert.deepEqual(planShuffleGlides(before, after), [
+    { row: 1, col: 0 }, { row: 0, col: 6 }, { row: 2, col: 2 },
+  ]);
+  assert.deepEqual(planShuffleGlides([red(2, 2)], after), [null, null, { row: 2, col: 2 }]);
+});
+
+test('opposing glides separate at mid-flight without pushing edge pieces off screen', () => {
+  const board = { rows: 9, cols: 7 };
+  const mid = SHUFFLE_GLIDE_SECONDS / 2;
+  const left = { x: 1, y: 3 }, right = { x: 2, y: 3 };
+  const forward = computeShuffleGlide(mid, left, right, board);
+  const backward = computeShuffleGlide(mid, right, left, board);
+  assert.ok(forward.y - backward.y >= 0.7);
+  assert.equal(computeShuffleGlide(mid, left, left, board).scale, 1);
+  for (const x of [0, 6]) {
+    for (const y of [0, 8]) {
+      const a = { x, y };
+      const b = { x, y: 8 - y };
+      const c = { x: 6 - x, y };
+      const vertical = computeShuffleGlide(mid, a, b, board);
+      const horizontal = computeShuffleGlide(mid, a, c, board);
+      assert.ok(vertical.x >= -0.16 && vertical.x <= board.cols - 1 + 0.16);
+      assert.ok(horizontal.y >= -0.16 && horizontal.y <= board.rows - 1 + 0.16);
+    }
+  }
+});
+
 test('a shuffled candy starts and ends exactly in its cells without a jump on the way', () => {
   const from = { x: 0, y: 0 };
   const to = { x: 8, y: 8 };

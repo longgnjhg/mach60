@@ -1,4 +1,4 @@
-import type { BoosterId, GridCell, GridPos, SpecialType } from './types';
+import type { BoosterId, CandyPiece, GridCell, GridPos, SpecialType } from './types';
 
 export interface HintNudgeState {
   fromDx: number;
@@ -94,6 +94,21 @@ export function computeEntryDelayStep(
   return Math.max(0, delay - step);
 }
 
+export const BOARD_ENTRY_SECONDS = 0.16;
+
+/** Count down to contact so a frame spanning the start of the wave keeps its elapsed time. */
+export function computeBoardEntryPose(remaining: number) {
+  const t = Math.max(0, Math.min(1, 1 - remaining / BOARD_ENTRY_SECONDS));
+  const size = t * t * (3 - 2 * t);
+  // Stretch through the descent, returning to natural proportions at touchdown.
+  const stretch = 1 + 0.11 * 4 * t * (1 - t);
+  return {
+    scaleX: size / stretch,
+    scaleY: size * stretch,
+    offsetY: (size - 1) * 0.38,
+  };
+}
+
 /**
  * Rhythmic directional nudge choreography for the two hinted candies.
  */
@@ -170,14 +185,21 @@ export function computePoppingTransform(
         ? 1 + Math.sin((u / 0.26) * Math.PI * 0.5) * 0.28
         : 1.28 * Math.pow(1 - (u - 0.26) / 0.74, 1.15);
     const scale = Math.max(0.14, swell);
+    // Stretch along the pull, then relax as the candy reaches the forge.
+    const dx = targetX - fromX;
+    const dy = targetY - fromY;
+    const distance = Math.hypot(dx, dy);
+    const stretch = distance ? 0.32 * Math.sin(Math.PI * moveT) : 0;
+    const axis = distance ? (dx * dx - dy * dy) / (distance * distance) : 0;
+    const aspect = 1 + stretch * Math.abs(axis);
     const alpha = u < 0.74 ? 1 : Math.max(0, 1 - (u - 0.74) / 0.26);
     return {
       x,
       y,
-      scaleX: scale * (1 + moveT * 0.22),
-      scaleY: scale * (1 - moveT * 0.16),
+      scaleX: axis > 0 ? scale * aspect : scale / aspect,
+      scaleY: axis > 0 ? scale / aspect : scale * aspect,
       alpha,
-      rotation: moveT * 0.54,
+      rotation: moveT * (dx < 0 ? -0.54 : 0.54),
     };
   }
 
@@ -187,13 +209,15 @@ export function computePoppingTransform(
     u < PEAK_SWELL
       ? 1 + Math.sin(swellU * Math.PI * 0.5) * 0.42
       : 1.42 * Math.pow(1 - shrinkU, 1.55);
-  const alpha = u < 0.38 ? 1 : Math.max(0, 1 - Math.pow(shrinkU, 1.3));
-  const wobble = Math.sin(swellU * Math.PI) * 0.09;
+  const fade = Math.max(0, (u - 0.38) / 0.62);
+  const alpha = 1 - fade * fade * (3 - 2 * fade);
+  // Reverse the squash through neutral at release without a one-frame jump.
+  const wobble = 0.09 * Math.sin(swellU * Math.PI) - 0.08 * Math.sin(shrinkU * Math.PI);
   return {
     x: fromX,
     y: fromY,
-    scaleX: Math.max(0.05, popScale * (1 + (u < PEAK_SWELL ? wobble : -0.065))),
-    scaleY: Math.max(0.05, popScale * (1 - (u < PEAK_SWELL ? wobble * 0.82 : -0.075))),
+    scaleX: Math.max(0.05, popScale * (1 + wobble)),
+    scaleY: Math.max(0.05, popScale / (1 + wobble)),
     alpha,
     rotation: u < PEAK_SWELL ? Math.sin(swellU * Math.PI) * 0.1 : shrinkU * 0.26,
   };
@@ -266,8 +290,8 @@ export interface SpringStepResult {
 }
 
 /**
- * Symplectic (semi-implicit) damped harmonic spring integrator with automatic 2-substep
- * stability for larger frame deltas. Prevents overshoot/jitter across 30–144Hz displays.
+ * Implicit midpoint integration keeps the bounce height consistent across refresh rates.
+ * Solve for the velocity halfway through each step, then use it for both updates.
  */
 export function stepDampedSpring(
   value: number,
@@ -281,16 +305,18 @@ export function stepDampedSpring(
   posEpsilon = 0.003,
   velEpsilon = 0.03,
 ): SpringStepResult {
-  const safeDt = Math.max(0.0001, Math.min(0.06, dt));
-  const substeps = safeDt > 0.018 ? 2 : 1;
+  const safeDt = Math.max(0, Math.min(0.06, dt));
+  const substeps = Math.max(1, Math.ceil(safeDt * 60));
   const h = safeDt / substeps;
+  const halfKick = stiffness * h * 0.5;
+  const divisor = 1 + (damping + halfKick) * h * 0.5;
   let x = value;
   let v = velocity;
 
   for (let i = 0; i < substeps; i++) {
-    const accel = -stiffness * (x - target) - damping * v;
-    v += accel * h;
-    x += v * h;
+    const midV = (v - halfKick * (x - target)) / divisor;
+    x += midV * h;
+    v = 2 * midV - v;
     if (x < clampMin) {
       x = clampMin;
       if (v < 0) v *= -0.25;
@@ -308,10 +334,10 @@ export function stepDampedSpring(
   return { value: x, velocity: v, settled: false };
 }
 
-/** Push on a candy's scale spring per unit of squash it should reach at its fullest. */
-const SQUASH_PUSH = 42;
+/** The board's scale spring (360, 19.5) peaks at about 1/35 of its launch speed. */
+const SQUASH_PUSH = 35;
 /** The hardest push, a squash of about 0.28; blasts that overlap would otherwise flatten a candy. */
-const MAX_SQUASH_PUSH = 12;
+const MAX_SQUASH_PUSH = 0.28 * SQUASH_PUSH;
 
 /**
  * The scale velocity that carries a candy to `squash` over the next few frames. Setting the size
@@ -320,6 +346,8 @@ const MAX_SQUASH_PUSH = 12;
 export function squashVelocity(squash: number, velocity = 0): number {
   return Math.max(-MAX_SQUASH_PUSH, Math.min(MAX_SQUASH_PUSH, velocity + squash * SQUASH_PUSH));
 }
+
+export const MAX_FALL_VELOCITY = 13.5;
 
 export interface GravityFallResult {
   y: number;
@@ -340,7 +368,7 @@ export function stepGravityFall(
   prevVelocity: number,
   dt: number,
   gravityAccel = 28.5,
-  maxVelocity = 13.5,
+  maxVelocity = MAX_FALL_VELOCITY,
 ): GravityFallResult {
   const dy = targetRow - currentY;
   if (Math.abs(dy) <= 0.008) {
@@ -462,33 +490,85 @@ export function swapDuration(combo: boolean): number {
   return combo ? 0.19 : 0.165;
 }
 
-/**
- * Tactile springy over-under swap choreography:
- * 1) Slight takeoff coil (u < 0.28)
- * 2) Lively over-under arc with travel stretch & clear foreground/background depth
- * 3) Expressive back-out spring overshoot (u in [0.64, 0.98]) that snaps cleanly to 1.0 at u = 1
- */
+export interface SwapHandoff extends SwapArcResult {
+  progress: number;
+}
+
+/** Carry the pose under the finger into the arc, including the selection lift.
+ * Store differences in cell units so the same correction works for the trail. */
+export function computeSwapHandoff(
+  held: CandyPiece,
+  other: CandyPiece,
+  time: number,
+  dragging: boolean,
+  progress: number,
+  start: SwapArcResult,
+): SwapHandoff {
+  const pulse = computeSelectionPulse(time, dragging ? held : undefined);
+  const drag = dragging ? computeDragAnticipation(held, other, time) : null;
+  return {
+    progress,
+    lead: {
+      x: held.x + (held.blastX ?? 0) + (drag?.leadDx ?? 0) - start.lead.x,
+      y: held.y + (held.blastY ?? 0) + (drag?.leadDy ?? 0) + pulse.bobY - start.lead.y,
+      scaleX: held.scaleX * pulse.scaleX - start.lead.scaleX,
+      scaleY: held.scaleY * pulse.scaleY - start.lead.scaleY,
+      rotation: held.rotation + pulse.tilt + (drag?.leadTilt ?? 0) - start.lead.rotation,
+    },
+    partner: {
+      x: other.x + (other.blastX ?? 0) + (drag?.partnerDx ?? 0) - start.partner.x,
+      y: other.y + (other.blastY ?? 0) + (drag?.partnerDy ?? 0) - start.partner.y,
+      scaleX: other.scaleX * (drag?.partnerScale ?? 1) - start.partner.scaleX,
+      scaleY: other.scaleY * (drag?.partnerScale ?? 1) - start.partner.scaleY,
+      rotation: other.rotation + (drag?.partnerTilt ?? 0) - start.partner.rotation,
+    },
+  };
+}
+
+/** Fade the displacement to zero with no change in velocity at the crossing or impact. */
+function handoffWeight(u: number, start: number, end: number): number {
+  const t = Math.max(0, (u - start) / (end - start));
+  return 1 - t * t * (3 - 2 * t);
+}
+
+function applyHandoff(
+  pose: SwapArcPieceState,
+  offset: SwapArcPieceState,
+  weight: number,
+): void {
+  pose.x += offset.x * weight;
+  pose.y += offset.y * weight;
+  pose.scaleX += offset.scaleX * weight;
+  pose.scaleY += offset.scaleY * weight;
+  pose.rotation += offset.rotation * weight;
+}
+
+/** Both cells are destinations. The lifted candy travels from partnerHome to leadHome. */
 export function computeSwapArcState(
   uRaw: number,
-  from: GridPos,
-  to: GridPos,
+  leadHome: GridPos,
+  partnerHome: GridPos,
   isCombo = false,
+  handoff?: SwapHandoff,
+  reducedMotion = false,
 ): SwapArcResult {
   const u = Math.max(0, Math.min(1, uRaw));
   // Smooth acceleration through the crossing with a short, soft catch.
   const baseEase = u * u * (3 - 2 * u);
-  const overshootAmp = isCombo ? 0.195 : 0.16;
+  const overshootAmp = reducedMotion ? 0 : isCombo ? 0.195 : 0.16;
   const catchU = Math.max(0, Math.min(1, (u - 0.5) / 0.5));
   const overshootWave = Math.sin(catchU * Math.PI) ** 2 * overshootAmp;
   const ease = u >= 1 ? 1 : baseEase + overshootWave;
   // Ease lateral movement and rotation to rest at both ends of the swap.
-  const arcEnv = Math.sin(u * Math.PI) ** 2;
+  const arcEnv = reducedMotion ? 0 : Math.sin(u * Math.PI) ** 2;
   const arc = arcEnv * (isCombo ? 0.38 : 0.34);
-  const isHoriz = from.row === to.row;
-  const dirSign = isHoriz ? Math.sign(to.col - from.col) || 1 : Math.sign(to.row - from.row) || 1;
+  const isHoriz = leadHome.row === partnerHome.row;
+  const dirSign = Math.sign(isHoriz
+    ? partnerHome.col - leadHome.col
+    : partnerHome.row - leadHome.row) || 1;
 
   // Slight takeoff coil, then travel stretch mid-flight. The squash on arrival is the settle spring's.
-  const takeoffCoil = u < 0.28 ? Math.sin((u / 0.28) * Math.PI) ** 2 * 0.05 : 0;
+  const takeoffCoil = !reducedMotion && u < 0.28 ? Math.sin((u / 0.28) * Math.PI) ** 2 * 0.05 : 0;
   const travelStretch = Math.pow(arcEnv, 1.2) * (isCombo ? 0.16 : 0.13);
   const netAxisStretch = travelStretch - takeoffCoil;
 
@@ -496,22 +576,28 @@ export function computeSwapArcState(
   const partnerScale = 1 - arcEnv * (isCombo ? 0.125 : 0.115);
   const whipRot = (arcEnv * (isCombo ? 0.22 : 0.185) - overshootWave * 0.65) * dirSign;
 
-  return {
+  const pose = {
     lead: {
-      x: to.col + (from.col - to.col) * ease + (isHoriz ? 0 : -arc * dirSign),
-      y: to.row + (from.row - to.row) * ease + (isHoriz ? -arc * dirSign : 0),
+      x: partnerHome.col + (leadHome.col - partnerHome.col) * ease + (isHoriz ? 0 : -arc * dirSign),
+      y: partnerHome.row + (leadHome.row - partnerHome.row) * ease + (isHoriz ? -arc * dirSign : 0),
       scaleX: leadScale * (isHoriz ? 1 + netAxisStretch : 1 - netAxisStretch * 0.74),
       scaleY: leadScale * (isHoriz ? 1 - netAxisStretch * 0.74 : 1 + netAxisStretch),
       rotation: u >= 1 || u <= 0 ? 0 : whipRot,
     },
     partner: {
-      x: from.col + (to.col - from.col) * ease + (isHoriz ? 0 : arc * dirSign),
-      y: from.row + (to.row - from.row) * ease + (isHoriz ? arc * dirSign : 0),
+      x: leadHome.col + (partnerHome.col - leadHome.col) * ease + (isHoriz ? 0 : arc * dirSign),
+      y: leadHome.row + (partnerHome.row - leadHome.row) * ease + (isHoriz ? arc * dirSign : 0),
       scaleX: partnerScale * (isHoriz ? 1 + netAxisStretch * 0.55 : 1 - netAxisStretch * 0.45),
       scaleY: partnerScale * (isHoriz ? 1 - netAxisStretch * 0.45 : 1 + netAxisStretch * 0.55),
       rotation: u >= 1 || u <= 0 ? 0 : -whipRot * 0.78,
     },
   };
+  if (handoff && u < 0.5) {
+    const weight = handoffWeight(u, handoff.progress, 0.5);
+    applyHandoff(pose.lead, handoff.lead, weight);
+    applyHandoff(pose.partner, handoff.partner, weight);
+  }
+  return pose;
 }
 
 /**
@@ -568,25 +654,70 @@ export function planShuffleGlides(
     if (cells) cells.push({ row, col });
     else homes.set(color, [{ row, col }]);
   }
-  // Last in, first out: candies cross the board rather than shift to the next cell.
-  return after.map(({ color }) => homes.get(color)?.pop() ?? null);
+  // Reserve unchanged cells first, even when a shuffle had to regenerate a color.
+  const destinations = new Map<string, number[]>();
+  const plan = after.map(({ color, row, col }, i) => {
+    const cells = homes.get(color);
+    if (!cells) return null;
+    const same = cells.findIndex(p => p.row === row && p.col === col);
+    if (same >= 0) return cells.splice(same, 1)[0];
+    const indices = destinations.get(color);
+    if (indices) indices.push(i);
+    else destinations.set(color, [i]);
+    return null;
+  });
+
+  // Untangle same-color paths. Each exchange strictly reduces the sum of squared
+  // distances, favoring several short trips over one flight across the board.
+  const cost = (from: GridPos, i: number) =>
+    (from.row - after[i].row) ** 2 + (from.col - after[i].col) ** 2;
+  for (const [color, indices] of destinations) {
+    const cells = homes.get(color)!;
+    const count = Math.min(cells.length, indices.length);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let a = 0; a < count; a++) {
+        for (let b = a + 1; b < count; b++) {
+          const i = indices[a], j = indices[b];
+          if (cost(cells[a], i) + cost(cells[b], j) <= cost(cells[b], i) + cost(cells[a], j)) continue;
+          [cells[a], cells[b]] = [cells[b], cells[a]];
+          changed = true;
+        }
+      }
+    }
+    for (let k = 0; k < count; k++) plan[indices[k]] = cells[k];
+  }
+  return plan;
 }
 
-/** One candy's place on its curved way to its new cell, bowing around the middle of the board. */
+// Ease the arc back inside the rim before the sprite can reach a screen edge.
+function softenGlideEdge(value: number, count: number) {
+  const edge = Math.max(0, Math.min(count - 1, value));
+  const excess = value - edge;
+  return edge + excess / (1 + 5 * Math.abs(excess));
+}
+
+/** Opposing trips pass on separate arcs. Cap the sideways excursion on long trips. */
 export function computeShuffleGlide(
   time: number,
   from: { x: number; y: number },
   to: { x: number; y: number },
+  board?: { rows: number; cols: number },
 ): { x: number; y: number; scale: number; done: boolean } {
   const u = Math.max(0, Math.min(1, time / SHUFFLE_GLIDE_SECONDS));
   const ease = u * u * u * (u * (u * 6 - 15) + 10);
   const dx = to.x - from.x;
   const dy = to.y - from.y;
-  const bow = Math.sin(ease * Math.PI) * 0.2;
+  const distance = Math.hypot(dx, dy);
+  const lift = distance > 0 && u < 1 ? Math.sin(ease * Math.PI) : 0;
+  const bow = lift * Math.min(0.38, 0.58 / Math.max(1, distance));
+  const x = from.x + dx * ease - dy * bow;
+  const y = from.y + dy * ease + dx * bow;
   return {
-    x: from.x + dx * ease - dy * bow,
-    y: from.y + dy * ease + dx * bow,
-    scale: 1 - Math.sin(ease * Math.PI) * 0.2,
+    x: board ? softenGlideEdge(x, board.cols) : x,
+    y: board ? softenGlideEdge(y, board.rows) : y,
+    scale: 1 - lift * 0.14,
     done: u >= 1,
   };
 }
@@ -600,6 +731,8 @@ export function computeRevertBounceState(
   a: GridPos,
   b: GridPos,
   contactSpan = 0,
+  handoff?: SwapHandoff,
+  reducedMotion = false,
 ): {
   pieceA: SwapArcPieceState;
   pieceB: SwapArcPieceState;
@@ -613,7 +746,10 @@ export function computeRevertBounceState(
   let squash = 0;
   // With rendered pieces, keep the centers apart by their compressed width.
   // The default point model is also used to sample the unrestricted lunge.
-  if (contactSpan > 0) {
+  if (reducedMotion) {
+    // Keep the tile feedback and let any drag settle directly back home.
+    reach = 0;
+  } else if (contactSpan > 0) {
     const span = Math.min(0.95, contactSpan);
     const press = Math.max(0, 1 - Math.abs(u - 0.38) / 0.18);
     const compression = press * press * (3 - 2 * press);
@@ -637,11 +773,11 @@ export function computeRevertBounceState(
     squash = 0.255 * Math.exp(-3.6 * t) * Math.sin(t * Math.PI * 2.15 + 0.35) * (1 - t);
   }
 
-  const wobble = Math.sin(u * Math.PI * 4.2) * Math.pow(1 - u, 1.15) * 0.21;
+  const wobble = reducedMotion ? 0 : Math.sin(u * Math.PI * 4.2) * Math.pow(1 - u, 1.15) * 0.21;
   const sx = isHoriz ? 1 - squash : 1 + squash * 0.82;
   const sy = isHoriz ? 1 + squash * 0.82 : 1 - squash;
 
-  return {
+  const pose = {
     pieceA: {
       x: a.col + (b.col - a.col) * reach,
       y: a.row + (b.row - a.row) * reach,
@@ -658,6 +794,12 @@ export function computeRevertBounceState(
     },
     justImpacted: u >= 0.38,
   };
+  if (handoff && !pose.justImpacted) {
+    const weight = handoffWeight(u, handoff.progress, 0.38);
+    applyHandoff(pose.pieceA, handoff.lead, weight);
+    applyHandoff(pose.pieceB, handoff.partner, weight);
+  }
+  return pose;
 }
 
 export interface IdleBreathTransform {
@@ -709,14 +851,17 @@ export interface SelectionPulseState {
 /**
  * Playful elastic levitation & rhythmic breathing for the currently selected candy tile.
  */
-export function computeSelectionPulse(time: number): SelectionPulseState {
-  const breath = Math.sin(time * 6.8);
+export function computeSelectionPulse(time: number, dragged?: CandyPiece): SelectionPulseState {
+  // Let the finger take over from the idle animation as the pull grows.
+  const pull = dragged ? Math.hypot(dragged.blastX ?? 0, dragged.blastY ?? 0) : 0;
+  const floating = Math.max(0, 1 - pull / 0.24);
+  const breath = Math.sin(time * 6.8) * floating;
   const bob = Math.sin(time * 5.2) * 0.048;
   return {
     scaleX: 1.085 + breath * 0.044,
     scaleY: 1.085 - breath * 0.034,
-    bobY: -0.052 + bob,
-    tilt: Math.sin(time * 4.4) * 0.072,
+    bobY: (-0.052 + bob) * floating,
+    tilt: Math.sin(time * 4.4) * 0.072 * floating,
     glowAlpha: 0.66 + 0.28 * Math.sin(time * 6.8),
     haloScale: 1.03 + 0.045 * Math.sin(time * 6.8),
   };
@@ -1335,6 +1480,7 @@ export interface DragAnticipationState {
   partnerDy: number;
   leadTilt: number;
   partnerTilt: number;
+  partnerScale: number;
   tetherAlpha: number;
 }
 
@@ -1350,8 +1496,9 @@ export function computeDragAnticipation(
   const dx = dragTarget.col - selected.col;
   const dy = dragTarget.row - selected.row;
   const pulse = 0.5 + 0.5 * Math.sin(time * 11.5);
-  const leadReach = 0.13 + pulse * 0.035;
-  const partnerReach = 0.085 + pulse * 0.025;
+  // The physical pull already moves both centers. Only add a slight lean.
+  const leadReach = 0.02 + pulse * 0.01;
+  const partnerReach = 0.012 + pulse * 0.008;
   const tiltSign = dx !== 0 ? dx : dy;
   return {
     leadDx: dx * leadReach + 0,
@@ -1360,6 +1507,7 @@ export function computeDragAnticipation(
     partnerDy: -dy * partnerReach + 0,
     leadTilt: tiltSign * (0.075 + pulse * 0.025) + 0,
     partnerTilt: -tiltSign * (0.055 + pulse * 0.02) + 0,
+    partnerScale: 1.065,
     tetherAlpha: 0.45 + pulse * 0.4,
   };
 }
@@ -1695,7 +1843,7 @@ export function stepDiagonalSlide(
   if (Math.abs(dx) <= 0.006 && Math.abs(prevVx) <= 0.08) {
     return { x: targetCol, vx: 0, settled: true, tiltRad: 0 };
   }
-  const safeDt = Math.max(0.0005, Math.min(0.05, dt));
+  const safeDt = Math.max(0, Math.min(0.05, dt));
   const res = stepDampedSpring(currentX, prevVx, targetCol, 280, 24.5, safeDt, -2, 20, 0.006, 0.08);
   const clampedTilt = Math.max(-0.22, Math.min(0.22, -res.velocity * 0.026));
   return {
@@ -2168,11 +2316,6 @@ export interface FlyerFlightState {
   trailAlpha: number;
 }
 
-/**
- * Evaluates smooth quadratic Bezier flight kinematics for objective items gliding to the HUD
- * target panel: silky ease-in-out travel, gentle mid-flight aerodynamic stretch, buoyant bank
- * rotation, and exact monotonic scale taper from 1.2x (launch) to 0.7x (arrival).
- */
 /** Global slow-down factor for objective items flying to the HUD target panel (1.5x slower). */
 export const FLYER_DURATION_MULTIPLIER = 1.5;
 
@@ -2190,6 +2333,10 @@ export function computeFlyerFlightDuration(seq: number, kickDuration = 0): numbe
   return baseDuration * FLYER_DURATION_MULTIPLIER;
 }
 
+/**
+ * Follow a quadratic arc to the HUD. An optional launch velocity in pixels
+ * per second carries blast momentum into the first part of the flight.
+ */
 export function computeFlyerFlightState(
   uRaw: number,
   fromX: number,
@@ -2198,32 +2345,45 @@ export function computeFlyerFlightState(
   ctrlY: number,
   toX: number,
   toY: number,
+  launch?: { vx: number; vy: number; duration: number },
 ): FlyerFlightState {
   const u = Math.max(0, Math.min(1, uRaw));
-  // Crisp springy liftoff with silky mid-air glide and magnetic HUD pull-in
-  const cubicOut = 1 - Math.pow(1 - u, 3);
-  const cubicInOut = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
-  const e = 0.24 * cubicOut + 0.76 * cubicInOut;
+  // The first leg of the arc is long. Accelerate through the shorter second
+  // leg so the item reaches the counter during the tuck, then stop at u = 1.
+  const e = 0.5 * u * (1 + u) + 1.5 * u ** 6 * (1 - u);
+  const rate = 0.5 + u + 1.5 * u ** 5 * (6 - 7 * u);
   const inv = 1 - e;
-  const x = inv * inv * fromX + 2 * inv * e * ctrlX + e * e * toX;
-  const y = inv * inv * fromY + 2 * inv * e * ctrlY + e * e * toY;
+  let x = inv * inv * fromX + 2 * inv * e * ctrlX + e * e * toX;
+  let y = inv * inv * fromY + 2 * inv * e * ctrlY + e * e * toY;
+  let dx = 2 * (inv * (ctrlX - fromX) + e * (toX - ctrlX)) * rate;
+  let dy = 2 * (inv * (ctrlY - fromY) + e * (toY - ctrlY)) * rate;
 
-  // Derivative along Bezier curve for heading & subtle banking
-  const dx = 2 * inv * (ctrlX - fromX) + 2 * e * (toX - ctrlX);
-  const dy = 2 * inv * (ctrlY - fromY) + 2 * e * (toY - ctrlY);
-  const speedNorm = Math.hypot(dx, dy);
-  const tangentAngle = speedNorm > 0.001 ? Math.atan2(dy, dx) : -Math.PI * 0.5;
+  if (launch) {
+    // The uncorrected starting derivative is control minus start (rate = 0.5).
+    // Add only the difference. This basis has unit slope at launch and zero
+    // value and slope on arrival. Use its derivative for the heading too.
+    const deltaX = launch.vx * launch.duration - (ctrlX - fromX);
+    const deltaY = launch.vy * launch.duration - (ctrlY - fromY);
+    const carry = u * (1 - u) ** 6;
+    const carryRate = (1 - u) ** 5 * (1 - 7 * u);
+    x += deltaX * carry;
+    y += deltaY * carry;
+    dx += deltaX * carryRate;
+    dy += deltaY * carryRate;
+  }
+  const tangentAngle = u === 1 ? Math.atan2(toY - ctrlY, toX - ctrlX) : Math.atan2(dy, dx);
 
   const baseScale = computeFlyerScale(u);
   const midArc = Math.sin(u * Math.PI);
   // Subtle joyful stretch mid-flight, returning cleanly to uniform scale at u=0 and u=1
-  const stretch = 1 + midArc * 0.085;
+  const stretch = 1 + midArc ** 2 * 0.085;
   const scaleX = baseScale * stretch;
   const scaleY = baseScale / Math.sqrt(stretch);
 
-  // Expressive playful bank & gentle spin along flight arc
-  const bankSign = dx >= 0 ? 1 : -1;
-  const bankRotation = bankSign * midArc * 0.24 + Math.sin(u * Math.PI * 2) * 0.09;
+  // Roll through neutral when the arc changes direction.
+  const span = Math.max(1, Math.hypot(toX - fromX, toY - fromY));
+  const bank = dx / Math.hypot(dx, span * 0.3);
+  const bankRotation = midArc ** 2 * (bank * 0.24 + Math.sin(u * Math.PI * 2) * 0.09);
 
   // Trail fades in quickly on launch and dissolves cleanly before landing on HUD
   const trailAlpha =
@@ -2265,7 +2425,7 @@ export function computeFlyerArcControlPoint(
 
   // Fan alternating items smoothly outward when multiple items fly in one burst
   const laneRank = Math.floor(idx / 2) % 3;
-  const sideBias = Math.abs(dx) > safeCell * 0.45 ? -Math.sign(dx) : idx % 2 === 0 ? -1 : 1;
+  const sideBias = Math.abs(dx) > safeCell * 0.45 ? -Math.sign(dx) : -1;
   const altSign = idx % 2 === 0 ? sideBias : -sideBias;
   const lateralBow = altSign * (safeCell * (0.68 + laneRank * 0.36) + Math.min(54, dist * 0.09));
 
@@ -2350,7 +2510,7 @@ export function computeFlyerOrientationState(
   }
 
   return {
-    rotation: bank * 1.1 + spin * 0.72 + Math.sin(u * Math.PI * 1.25) * 0.24,
+    rotation: bank * 1.1 + spin * 0.72 + Math.sin(u * Math.PI) ** 2 * 0.18,
     facingLeft: false,
     flipY: 1,
   };
@@ -2562,8 +2722,9 @@ export function computeFlyerTwoPhaseState(
     const b = evalBallistic(life);
     const spd = Math.hypot(b.vx, b.vy);
     const tangentAngle = spd > 0.5 ? Math.atan2(b.vy, b.vx) : -Math.PI * 0.5;
-    const baseScale = 1.2 + Math.sin(p * Math.PI) * 0.14;
-    const stretch = 1 + Math.min(0.14, (spd / Math.max(120, safeCell * 6)) * 0.12) * Math.sin(p * Math.PI);
+    const swell = Math.sin(p * Math.PI) ** 2;
+    const baseScale = 1.2 + swell * 0.14;
+    const stretch = 1 + Math.min(0.14, (spd / Math.max(120, safeCell * 6)) * 0.12) * swell;
     const scaleX = baseScale * stretch;
     const scaleY = baseScale / Math.sqrt(stretch);
     const trailAlpha = life < 0.04 ? life / 0.04 : 1;
@@ -2583,31 +2744,23 @@ export function computeFlyerTwoPhaseState(
     };
   }
 
-  const endBallistic = evalBallistic(kd);
-  const launchX = endBallistic.x;
-  const launchY = endBallistic.y;
-  const speedEnd = Math.hypot(endBallistic.vx, endBallistic.vy);
-  const toDist = Math.hypot(spec.toX - launchX, spec.toY - launchY);
-  const lead = Math.min(Math.max(76, safeCell * 2.1), Math.max(36, toDist * 0.46));
-  const dirCtrlX = speedEnd > 1 ? launchX + (endBallistic.vx / speedEnd) * lead : spec.ctrlX;
-  const dirCtrlY = speedEnd > 1 ? launchY + (endBallistic.vy / speedEnd) * lead : spec.ctrlY;
-  const loftMidX = (launchX + spec.toX) * 0.5;
-  const loftMidY = Math.min(launchY, spec.toY) - Math.max(54, safeCell * 1.15);
-  const homingCtrlX = dirCtrlX * 0.62 + loftMidX * 0.38;
-  const homingCtrlY = dirCtrlY * 0.62 + loftMidY * 0.38;
-
-  const uHoming = Math.max(0, Math.min(1, (life - kd) / Math.max(0.05, maxLife - kd)));
+  const end = evalBallistic(kd);
+  const duration = maxLife - kd;
+  const uHoming = (life - kd) / duration;
+  // Keep the assigned side of the fan relative to the new launch point.
   const flight = computeFlyerFlightState(
     uHoming,
-    launchX,
-    launchY,
-    homingCtrlX,
-    homingCtrlY,
+    end.x,
+    end.y,
+    spec.ctrlX + (end.x - spec.fromX) * 0.5,
+    spec.ctrlY,
     spec.toX,
     spec.toY,
+    { vx: end.vx, vy: end.vy, duration },
   );
-  // Blend residual spin smoothly down as the flyer homes into the HUD panel
-  const spinAngle = endBallistic.spinAngle * Math.pow(1 - uHoming, 1.4);
+  const spinVelocity = kickSpin * Math.exp(-2.2 * kd);
+  const spinAngle = end.spinAngle * (1 - uHoming) ** 2 * (1 + 2 * uHoming)
+    + spinVelocity * duration * uHoming * (1 - uHoming) ** 6;
 
   return {
     ...flight,
@@ -2740,7 +2893,7 @@ export function computeFlyerTargetScaleState(
   } else if (u <= 0.885) {
     // Buoyant apex kiss right beside/at the medallion before magnetic tuck
     dockProgress = (u - 0.84) / 0.16;
-    const k = (u - 0.84) / 0.045;
+    const k = smoothstep(0.84, 0.885, u);
     baseScale = isObstacle
       ? nearPanelScale * (1 - k * 0.015)
       : nearPanelScale * (1 + Math.sin(k * Math.PI) * 0.032 - k * 0.009);
@@ -2766,7 +2919,7 @@ export function computeFlyerTargetScaleState(
       ? Math.max(0, Math.min(1, input.blastProgress as number))
       : 0.5;
     const recoilCap = isObstacle ? Math.max(baseScale, launchCrest + 0.055) : nearPanelScale;
-    baseScale = Math.min(recoilCap, baseScale + Math.sin(bp * Math.PI) * 0.055);
+    baseScale = Math.min(recoilCap, baseScale + Math.sin(bp * Math.PI) ** 2 * 0.055);
   }
 
   let ratioX = 1;
@@ -5203,7 +5356,7 @@ export function computeFallAirMotion(
   remainingCells = Infinity,
 ): FallAirMotionState {
   const vel = Number.isFinite(velocityRaw) ? Math.max(0, velocityRaw) : 0;
-  const maxVel = Number.isFinite(maxVelocityRaw) && maxVelocityRaw > 0.1 ? maxVelocityRaw : 13.5;
+  const maxVel = Number.isFinite(maxVelocityRaw) && maxVelocityRaw > 0.1 ? maxVelocityRaw : MAX_FALL_VELOCITY;
   const col = Number.isFinite(colRaw) ? colRaw : 0;
   const t = Number.isFinite(timeSecRaw) ? timeSecRaw : 0;
   const speedNorm = Math.max(0, Math.min(1, vel / maxVel));
