@@ -8,6 +8,7 @@ import {
   POP_RELEASE,
   SPECIAL_IMPLOSION_DURATION,
 } from './animation';
+import { applyGraphicsPreset, updateGraphicsSetting } from './graphics';
 import { collectBoardLights } from './boardLight';
 import { CANDY_PALETTE, GameVfxState } from './renderer';
 import { computeMatchSpark, renderRoyalEffects, renderRoyalParticles } from './royalEffects';
@@ -15,6 +16,50 @@ import { computeMatchSpark, renderRoyalEffects, renderRoyalParticles } from './r
 const metrics = {
   cellSize: 50, originX: 20, originY: 100, rows: 7, cols: 7, boardWidth: 350, boardHeight: 350,
 };
+
+test('Battery Saver keeps the match pop and directional drops without secondary sprays', () => {
+  for (const preset of ['low', 'medium', 'high'] as const) {
+    const vfx = new GameVfxState();
+    vfx.applyGraphicsSettings(applyGraphicsPreset(preset));
+    const cells = [2, 3, 4].map(col => ({ row: 3, col }));
+    const snapshot = new Map(cells.map(p => [`3,${p.col}`, { color: 'blue', special: 'none' } as const]));
+    vfx.spawnMatchBeams([{ cells, color: 'blue', spawnPos: cells[1], spawnSpecial: 'none' }], metrics);
+    vfx.ingestEffects(cells.map(p => ({ ...p, type: 'clear', color: 'blue' })), metrics, 0, snapshot);
+    assert.equal(vfx.poppingCandies.length, 3);
+    assert.equal(vfx.matchBeams.length, 1);
+    assert.equal(vfx.particles.filter(p => p.active && p.kind === 'jelly-droplet').length, 6);
+    assert.equal(vfx.activeParticleCount, preset === 'low' ? 6 : 17);
+  }
+});
+
+test('automatic simplification clears decorations, keeps blast feedback and honors manual choices', () => {
+  const vfx = new GameVfxState();
+  const auto = applyGraphicsPreset('high');
+  const blast = { type: 'explosion', row: 3, col: 3, color: 'red', radius: 1.6 } as const;
+  vfx.spawnBoardShuffleVortex(195, 275, 175);
+  vfx.ingestEffects([blast], metrics, 0);
+  assert.ok(vfx.flourishes.length > 0);
+  assert.ok(vfx.particles.some(p => p.active && p.kind === 'smoke-puff'));
+  vfx.applyGraphicsSettings(auto, true);
+  assert.equal(vfx.flourishes.length, 0);
+  assert.equal(vfx.activeParticleCount, vfx.particles.filter(p => p.active).length);
+  assert.ok(vfx.particles.every(p => !p.active || p.kind !== 'smoke-puff'));
+  vfx.clearDynamic();
+  vfx.ingestEffects([blast], metrics, 0);
+  assert.equal(vfx.juiceSplashes.length, 1);
+  assert.deepEqual(new Set(vfx.particles.filter(p => p.active).map(p => p.kind)),
+    new Set(['shockwave-ring', 'jelly-droplet']));
+  vfx.spawnObstacleDebris(3, 3, 'icing', metrics);
+  assert.ok(vfx.particles.every(p => !p.active || p.kind !== 'smoke-puff'));
+  vfx.applyGraphicsSettings(auto, false);
+  vfx.ingestEffects([blast], metrics, 0);
+  assert.ok(vfx.particles.some(p => p.active && p.kind === 'smoke-puff'));
+  vfx.applyGraphicsSettings(updateGraphicsSetting(auto, 'particleLevel', 'full'), true);
+  assert.equal(vfx.simplifiedParticles, false);
+  vfx.applyGraphicsSettings(updateGraphicsSetting(auto, 'particleLevel', 'off'), true);
+  vfx.ingestEffects([blast], metrics, 0);
+  assert.equal(vfx.activeParticleCount, 0);
+});
 
 test('entrance sparkles follow the wave and reduced motion skips board flashes and shake', () => {
   const vfx = new GameVfxState();

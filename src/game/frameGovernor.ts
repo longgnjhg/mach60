@@ -18,6 +18,7 @@ const SLOW_MS = 24;
 const VERY_SLOW_MS = 40;
 const MIN_GAIN = 0.12;
 const RETRY_MS = 15_000;
+const PARTICLE_RECOVERY_WINDOWS = 3;
 
 export class FrameGovernor {
   private step = 0;
@@ -29,7 +30,14 @@ export class FrameGovernor {
   /** The speed at the lowest resolution, while the full one is tried again right after it. */
   private lowest: number | null = null;
   private retryMs = RETRY_MS;
+  private resolutionCooldownMs = 0;
   private mildlySlow = false;
+  private recoveryWindows = 0;
+
+  /** Spare the device extra particles until three consecutive smooth windows. */
+  get limitParticles(): boolean {
+    return this.recoveryWindows > 0;
+  }
 
   /** The most device pixels per CSS pixel to draw. */
   get cap(): number {
@@ -44,6 +52,8 @@ export class FrameGovernor {
       this.skipMs -= frameMs;
       return false;
     }
+    // Keep measuring particle recovery while resolution changes are on hold.
+    this.resolutionCooldownMs = Math.max(0, this.resolutionCooldownMs - frameMs);
     this.samples.push(frameMs);
     this.elapsed += frameMs;
     if (this.elapsed < WINDOW_MS || this.samples.length < MIN_FRAMES) return false;
@@ -51,7 +61,13 @@ export class FrameGovernor {
     this.samples = [];
     this.elapsed = 0;
 
+    if (this.limitParticles) {
+      this.recoveryWindows = median <= SLOW_MS ? this.recoveryWindows - 1 : PARTICLE_RECOVERY_WINDOWS;
+    }
+
     if (this.lowest !== null) {
+      // Finish the comparison at the same particle density before shedding work.
+      if (median > SLOW_MS) this.recoveryWindows = PARTICLE_RECOVERY_WINDOWS;
       const helped = this.lowest <= median * (1 - MIN_GAIN);
       this.lowest = null;
       if (helped) {
@@ -59,7 +75,7 @@ export class FrameGovernor {
         this.skipMs = SETTLE_MS;
         return true;
       }
-      this.skipMs = this.retryMs;
+      this.resolutionCooldownMs = this.retryMs;
       this.retryMs *= 2;
       return false;
     }
@@ -73,6 +89,10 @@ export class FrameGovernor {
       return false;
     }
     this.mildlySlow = false;
+    if (this.resolutionCooldownMs > 0) {
+      this.recoveryWindows = PARTICLE_RECOVERY_WINDOWS;
+      return false;
+    }
     const next = Math.max(this.step + 1, this.firstUsefulStep(dpr));
     if (next < RESOLUTION_CAPS.length) {
       this.slowest ??= median;
@@ -80,7 +100,9 @@ export class FrameGovernor {
       this.skipMs = SETTLE_MS;
       return true;
     }
+    // No cheaper resolution left, including screens already at one device pixel.
     if (this.slowest === null || median <= this.slowest * (1 - MIN_GAIN)) {
+      this.recoveryWindows = PARTICLE_RECOVERY_WINDOWS;
       this.slowest = null;
       return false;
     }

@@ -446,6 +446,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
     },
     ref,
   ) {
+    const [governor] = React.useState(() => new FrameGovernor());
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const flyerCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const resizeFnRef = useRef<(() => void) | null>(null);
@@ -2629,7 +2630,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
     }, [levelKey]);
 
     useEffect(() => {
-      simRef.current.vfx.applyGraphicsSettings(graphicsSettings);
+      simRef.current.vfx.applyGraphicsSettings(graphicsSettings, governor.limitParticles);
       resizeFnRef.current?.();
     }, [graphicsSettings]);
 
@@ -2704,7 +2705,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       });
 
       const drawTitleBokeh = () => {
-        if (!s.vfx.ambientEffectsEnabled) return;
+        if (!s.vfx.ambientEffectsEnabled || s.vfx.simplifiedParticles) return;
         const stamps = [
           getBokehGlowStamp('103, 232, 249'),
           getBokehGlowStamp('240, 171, 252'),
@@ -2872,7 +2873,6 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
         activePointerId = null;
       };
 
-      const governor = new FrameGovernor();
       const handleResize = () => {
         const box = readCanvasViewport();
         if (box.width < 1 || box.height < 1) return;
@@ -2929,7 +2929,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
         }
       };
 
-      s.vfx.applyGraphicsSettings(propsRef.current.graphicsSettings);
+      s.vfx.applyGraphicsSettings(propsRef.current.graphicsSettings, governor.limitParticles);
       resizeFnRef.current = handleResize;
       handleResize();
       let resizeRafId = 0;
@@ -4009,12 +4009,13 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
         const curLevel = propsRef.current.level;
         const curTheme = propsRef.current.visualTheme;
         const gs = propsRef.current.graphicsSettings;
-        if (
-          fullSpeed &&
-          gs.resolutionScale === 'auto' &&
-          governor.push(rawDt * 1000, window.devicePixelRatio || 1)
-        ) {
-          handleResize();
+        if (fullSpeed && gs.resolutionScale === 'auto') {
+          const limited = governor.limitParticles;
+          const resize = governor.push(rawDt * 1000, window.devicePixelRatio || 1);
+          if (limited !== governor.limitParticles) {
+            s.vfx.applyGraphicsSettings(gs, governor.limitParticles);
+          }
+          if (resize) handleResize();
         }
         const renderSig = `${curTheme}|${gs.resolutionScale}|${gs.particleLevel}|${gs.postProcessing}|${gs.ambientEffects}|${gs.screenShake}|${getSpriteLoadVersion()}`;
 

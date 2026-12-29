@@ -2315,6 +2315,7 @@ export function renderRoyalEffects(
       drawHaloDotAt(ctx, p.x, p.y, sCell * 0.24 * wave.widthScale, beam.color);
       drawHaloDotAt(ctx, p.x, p.y, sCell * 0.13 * wave.widthScale, '#ffffff');
 
+      if (vfx.simplifiedParticles) continue;
       const needles = computeElectricDischargeNeedles(
         p.x,
         p.y,
@@ -2341,7 +2342,7 @@ export function renderRoyalEffects(
     }
     ctx.restore();
 
-    if (vfx.particleLevel !== 'off' && !vfx.reducedMotion) {
+    if (vfx.particleLevel !== 'off' && !vfx.reducedMotion && (!vfx.simplifiedParticles || beam.isSpecialForge)) {
       drawMatchSparks(ctx, beam, sCell, vfx.particleLevel === 'full');
     }
     if (beam.isSpecialForge) {
@@ -2439,7 +2440,7 @@ export function renderRoyalEffects(
         drawSkyMote(ctx, 0, 0, bloom.radius * (1.1 - flash * 0.45), bloom.color, bloom.lightColor);
         drawSugarStar(ctx, bloom.radius * flash * 0.56, bloom.lightColor, '#fff');
       }
-      if (wave < 1 && vfx.particleLevel !== 'off' && !vfx.reducedMotion) {
+      if (wave < 1 && vfx.particleLevel !== 'off' && !vfx.reducedMotion && !vfx.simplifiedParticles) {
         const count = vfx.particleLevel === 'full' ? 9 : 5;
         const sector = Math.PI * 2 / count;
         ctx.rotate(bloom.x * 0.04 + bloom.y * 0.06 + wave * 0.48);

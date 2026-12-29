@@ -308,6 +308,11 @@ type ParticleKind =
   | 'bubble'
   | 'crumb';
 
+// Decorative particles can be dropped without losing hit or objective feedback.
+const DECORATIVE_PARTICLES = new Set<ParticleKind>([
+  'smoke-puff', 'glow-ember', 'petal-spark', 'confetti-ribbon', 'bubble',
+]);
+
 function particleOpacity(kind: ParticleKind, age: number): number {
   const soft = kind === 'smoke-puff' || kind === 'bubble' || kind === 'glow-ember';
   const hold = soft ? 0.22 : 0.36;
@@ -754,6 +759,7 @@ export class GameVfxState {
   screenShakeEnabled = DEFAULT_GRAPHICS_SETTINGS.screenShake;
   ambientEffectsEnabled = DEFAULT_GRAPHICS_SETTINGS.ambientEffects;
   colorblindSymbolsEnabled = DEFAULT_GRAPHICS_SETTINGS.colorblindSymbols;
+  simplifiedParticles = false;
   private particleSpawnCounter = 0;
   ambientSeeds: Array<{ x: number; y: number; r: number; speed: number; phase: number }> = [];
 
@@ -891,7 +897,20 @@ export class GameVfxState {
     });
   }
 
-  applyGraphicsSettings(settings: GraphicsSettings): void {
+  applyGraphicsSettings(settings: GraphicsSettings, autoLimit = false): void {
+    // Respect explicit Full and Off choices. Never persist an automatic downgrade.
+    const simplify = settings.particleLevel === 'reduced' && (settings.quality === 'low' ||
+      (autoLimit && settings.resolutionScale === 'auto' && settings.targetFps === 60));
+    if (simplify && !this.simplifiedParticles) {
+      this.flourishes.length = 0;
+      for (const p of this.particles) {
+        if (p.active && DECORATIVE_PARTICLES.has(p.kind)) {
+          p.active = false;
+          this.activeParticleCount--;
+        }
+      }
+    }
+    this.simplifiedParticles = simplify;
     this.particleLevel = settings.particleLevel;
     this.postProcessing = settings.postProcessing;
     this.screenShakeEnabled = settings.screenShake;
@@ -970,7 +989,7 @@ export class GameVfxState {
     isComboPreview = false, cellSize = 50,
   ): void {
     const distance = Math.hypot(dx, dy);
-    if (this.reducedMotion || this.particleLevel === 'off' || distance === 0) return;
+    if (this.reducedMotion || this.particleLevel === 'off' || this.simplifiedParticles || distance === 0) return;
     const pal = CANDY_PALETTE[candyColor];
     const ux = dx / distance;
     const uy = dy / distance;
@@ -1066,6 +1085,9 @@ export class GameVfxState {
         { gravity: 135 * unit, drag: 0.93, secondaryColor: '#ffffff', keepAll: true },
       );
     }
+
+    // One halo is enough to identify a cascade on a slow device.
+    if (this.simplifiedParticles) return;
 
     // 4) Glittering sugar-crystal shards shooting outward
     const crystalCount = Math.max(3, Math.round(spec.crystalCount * densityScale));
@@ -1420,7 +1442,7 @@ export class GameVfxState {
     kind: FlourishKind, x: number, y: number, r: number, colors: readonly string[], count: number, maxLife: number,
     options?: { delay?: number; angle?: number },
   ): void {
-    if (this.particleLevel === 'off' || this.reducedMotion) return;
+    if (this.particleLevel === 'off' || this.reducedMotion || this.simplifiedParticles) return;
     if (this.flourishes.length >= MAX_FLOURISHES) this.flourishes.shift();
     this.flourishes.push({
       kind, x, y, r, colors, count, maxLife, angle: options?.angle, life: -(this.impactDelay + (options?.delay ?? 0)),
@@ -1477,7 +1499,7 @@ export class GameVfxState {
     },
   ): void {
     const stride = computeParticleSpawnStride(this.particleLevel);
-    if (stride === 0) return;
+    if (stride === 0 || (this.simplifiedParticles && DECORATIVE_PARTICLES.has(kind))) return;
     if (kind !== 'shockwave-ring' && stride > 1 && !options?.keepAll) {
       const slot = this.particleSpawnCounter % stride;
       this.particleSpawnCounter = (this.particleSpawnCounter + 1) % stride;
@@ -1594,6 +1616,8 @@ export class GameVfxState {
       );
     }
 
+    if (this.simplifiedParticles) return;
+
     // Launch fragments where the expanding shockwave actually is at release.
     // The heavier chips fall away while the stars hang just outside the rim.
     for (let i = 0; i < pieces; i++) {
@@ -1635,7 +1659,7 @@ export class GameVfxState {
     tint: string,
     explosionId: number,
   ): void {
-    if (this.reducedMotion || this.particleLevel === 'off') return;
+    if (this.reducedMotion || this.particleLevel === 'off' || this.simplifiedParticles) return;
     const full = this.particleLevel === 'full';
     const ring = Math.max(2, Math.round((full ? 7 : 4) * density * density));
     const rising = Math.max(1, Math.round((full ? 3 : 1) * density * density));
@@ -2270,7 +2294,7 @@ export class GameVfxState {
 
     // Powder trails the first chips. Frost from a hard shell dissipates faster
     // than the billowing cream inside a soft block.
-    if (profile.emitPowderPuff) {
+    if (profile.emitPowderPuff && !this.simplifiedParticles) {
       const count = full ? 7 : 3;
       const frost = profile.emitHardShards;
       for (let i = 0; i < count; i++) {
@@ -3436,6 +3460,8 @@ export class GameVfxState {
         const spreadY = line?.axis === 'v' ? 0.58 : 1;
         let phase = splash.seed;
         for (const layer of CLEAR_SPRAY) {
+          // Keep the directional drops, skip the delayed glitter and fragments.
+          if (this.simplifiedParticles && layer.kind !== 'jelly-droplet') continue;
           sprayRemainder += layer.count * density;
           const count = Math.floor(sprayRemainder);
           sprayRemainder -= count;
@@ -3644,7 +3670,7 @@ export class GameVfxState {
           true,
         );
         // Small after-blasts crackle round the edge as the main one cools
-        const satSplashes = explosionIndices.length > 1 ? 0 : this.particleLevel === 'full' ? 4 : 3;
+        const satSplashes = this.simplifiedParticles || explosionIndices.length > 1 ? 0 : this.particleLevel === 'full' ? 4 : 3;
         for (let si = 0; si < satSplashes; si++) {
           const sAng = (Math.PI * 2 * si) / satSplashes + (eff.row * 0.7 + eff.col * 1.1);
           const sDist = metrics.cellSize * radius * 0.52;
@@ -4146,7 +4172,7 @@ export class GameVfxState {
                 p.vx = bounce.vx;
                 p.vRot += bounce.spinKick;
                 const canSpawnBounceSpark =
-                  p.bounceCount === 1 &&
+                  !this.simplifiedParticles && p.bounceCount === 1 &&
                   ((this.particleLevel === 'full' &&
                     impactVy > 55 &&
                     this.activeParticleCount < POOL_SIZE - 24) ||
@@ -4553,7 +4579,7 @@ export class GameVfxState {
     }
 
     // Subtle rising golden / prismatic Fever Overdrive ambient sparks around the board perimeter
-    if (metrics && this.feverIntensity >= 0.4) {
+    if (metrics && !this.simplifiedParticles && this.feverIntensity >= 0.4) {
       this.feverEmberTimer -= dt;
       if (this.feverEmberTimer <= 0) {
         this.feverEmberTimer = this.feverIntensity >= 0.99 ? 0.09 : 0.17;
@@ -6160,7 +6186,7 @@ export function drawWorldBackdrop(
   } else {
     ctx.clearRect(0, 0, w, h);
   }
-  if (!vfx.ambientEffectsEnabled) {
+  if (!vfx.ambientEffectsEnabled || vfx.simplifiedParticles) {
     return;
   }
 
@@ -8657,7 +8683,7 @@ export function renderGameFrame(
   drawWorldBackdrop(ctx, width, height, theme, vfx, visualTheme);
 
   // 1b. Ambient Floating Bokeh Orbs & Starlight Motes (zero-GC deterministic sky depth)
-  if (vfx.ambientEffectsEnabled) {
+  if (vfx.ambientEffectsEnabled && !vfx.simplifiedParticles) {
     ctx.save();
     const ambientFactor =
       vfx.particleLevel === 'full'

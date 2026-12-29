@@ -59,3 +59,32 @@ test('a screen without spare pixels is left alone', () => {
   // At 1.5 device pixels the first step that changes anything is 1.
   assert.deepEqual(run(new FrameGovernor(), 1000, (cap) => (cap > 1 ? 40 : 16), 1.5), [2, 1]);
 });
+
+test('slow frames can trim particles at native 1x without resizing or reacting to a single hitch', () => {
+  const gov = new FrameGovernor();
+  run(gov, 32, () => 16, 1);
+  run(gov, 1, () => 3000, 1);
+  run(gov, 50, () => 32, 1);
+  assert.equal(gov.limitParticles, false);
+  assert.deepEqual(run(gov, 50, () => 32, 1), [2]);
+  assert.equal(gov.limitParticles, true);
+  run(gov, 200, () => 16, 1);
+  assert.equal(gov.limitParticles, true);
+  run(gov, 100, () => 16, 1);
+  assert.equal(gov.limitParticles, false);
+});
+
+test('particles recover even during a resolution cooldown, and stay intact if resizing suffices', () => {
+  const gov = new FrameGovernor();
+  assert.deepEqual(run(gov, 240, () => 50), [2, 1.5, 1, 2]);
+  assert.equal(gov.limitParticles, true);
+  run(gov, 400, () => 16);
+  assert.equal(gov.limitParticles, false);
+  // A second slowdown during the same cooldown can still trim the spray.
+  assert.deepEqual(run(gov, 80, () => 50), [2]);
+  assert.equal(gov.limitParticles, true);
+  const smooth = new FrameGovernor();
+  run(smooth, 1000, cap => cap * 19);
+  assert.equal(smooth.cap, 1);
+  assert.equal(smooth.limitParticles, false);
+});
